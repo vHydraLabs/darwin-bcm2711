@@ -305,7 +305,7 @@ void mmu_sysreg_write(u32 r, u64 v) {
 }
 
 /* ---- stage 2 and EL2's own map ---- */
-static u64 s2_l1[512] __attribute__((aligned(4096))), s2_low[512] __attribute__((aligned(4096))), s2_io[512] __attribute__((aligned(4096)));
+static u64 s2_l1[512] __attribute__((aligned(4096))), s2_low[512] __attribute__((aligned(4096))), s2_io[512] __attribute__((aligned(4096))), s2_uart[512] __attribute__((aligned(4096))), el2_low[512] __attribute__((aligned(4096)));
 static u64 el2_l1[512] __attribute__((aligned(4096))), el2_io[512] __attribute__((aligned(4096)));
 void el2_mmu_on(u64 ttbr, u64 tcr, u64 mair);
 #define S2_NORMAL (0xfULL << 2 | 3 << 6 | 3 << 8 | D_AF | 1)
@@ -313,18 +313,21 @@ void el2_mmu_on(u64 ttbr, u64 tcr, u64 mair);
 void mmu_init_cpu(u32 c) {
     if (c == 0) {
         for (u64 i = 0; i < 512; i++) {
-            u64 a = i << 21, io = 0xc0000000ULL + a;
+            u64 a = i << 21, io = 0xc0000000ULL + a, uart = 0xfe200000ULL + (i << 12);
+            el2_low[i] = a | 3 << 8 | D_AF | 1 | (fb_base && a + 0x200000 > fb_base && a < fb_base + fb_size ? 2 << 2 | 1ULL << 54 : 0);
+            s2_uart[i] = uart == 0xfe201000 ? 0 : uart | S2_DEVICE | 2;
             /* The page-table walker reads the shadow tables through stage 2; the guest may not write them. */
             s2_low[i] = a >= MON_END ? a | S2_NORMAL : a >= SHADOW_PA ? a | (S2_NORMAL & ~(2ULL << 6)) : 0;
             s2_io[i] = io < 0xfc000000 ? io | S2_NORMAL : io == VGIC_PA || io == 0xff800000 ? 0 : io | S2_DEVICE;
             el2_io[i] = io | (io < 0xfc000000 ? 0 : 1 << 2 | 1ULL << 54) | 3 << 8 | D_AF | 1;
         }
+        s2_io[(0xfe200000 - 0xc0000000) >> 21] = (u64)s2_uart | 3;
         s2_l1[0] = (u64)s2_low | 3; s2_l1[1] = 0x40000000 | S2_NORMAL; s2_l1[2] = 0x80000000 | S2_NORMAL; s2_l1[3] = (u64)s2_io | 3;
         for (u64 i = 4; i < 8; i++) s2_l1[i] = i << 30 | S2_NORMAL;
         for (u64 i = 0; i < 8; i++) el2_l1[i] = i << 30 | 3 << 8 | D_AF | 1;
-        el2_l1[3] = (u64)el2_io | 3;
+        el2_l1[3] = (u64)el2_io | 3; el2_l1[0] = (u64)el2_low | 3;
     }
-    el2_mmu_on((u64)el2_l1, 28 | 1 << 8 | 1 << 10 | 3 << 12 | 1 << 16 | 1ULL << 31 | 1 << 23, 0x04ff);
+    el2_mmu_on((u64)el2_l1, 28 | 1 << 8 | 1 << 10 | 3 << 12 | 1 << 16 | 1ULL << 31 | 1 << 23, 0x4404ff);
     WR(vttbr_el2, s2_l1); WR(vtcr_el2, 28 | 1 << 6 | 1 << 8 | 1 << 10 | 3 << 12 | 1 << 16 | 1ULL << 31);
     if (c == 0) {
         for (int u = 0; u < 2; u++) for (int l = 3; l > 0; l--) { poison[u][l] = raw_page(); fill(poison[u][l], poison_entry(u, l)); }

@@ -14,8 +14,23 @@ LINK_VA, KC_PA = 0xFFFFFE0007004000, 0x41004000          # equal modulo 32 MiB (
 PHYS_BASE = KC_PA - 0x100000; VIRT_BASE = LINK_VA - 0x100000
 GUEST_PA = 0x40000000
 HVCTAB_PA, SHADOW_PA, SHADOW_SIZE = 0x400000, 0x10000000, 0x08000000
+BUNDLE_PA, BUNDLE_MAGIC = 0x20000000, 0x31345049504D4C4D
 VGIC_PA, IO_BASE = 0xFC800000, 0xFC000000
 ENTRY_VA = 0xFFFFFE0007D82488
+CONFIG = """# macOS 15.6.1 on a Raspberry Pi 4 (2 GB or more)
+arm_64bit=1
+kernel=malum.img
+kernel_address=0x80000
+initramfs macos15.bin 0x20000000
+device_tree=bcm2711-rpi-4-b.dtb
+device_tree_address=0x1f000000
+device_tree_end=0x1ff00000
+enable_uart=1
+uart_2ndstage=1
+gpu_mem=64
+disable_overscan=1
+hdmi_force_hotplug=1
+"""
 q = lambda *a: struct.pack(f"<{len(a)}Q", *a)
 up = lambda v, a: (v + a - 1) & -a
 
@@ -57,14 +72,40 @@ def device_tree(raw, a, mem_size, freq, rd, tc):
     for n in ("aes", "pcie", "gfx", "iosurface-mapper", "pl061-buttons", "pvpanic"): drop(f"{io}/{n}")
     return dt.serialize()
 
+def write_bundle(files, out):
+    """One file for the firmware to load at BUNDLE_PA; the monitor copies its parts into place."""
+    off, parts = 4096, []
+    for f, pa in files: n = Path(f).stat().st_size; parts.append((off, pa, n, f)); off = up(off + n, 4096)
+    assert BUNDLE_PA + off <= 0x3B000000, "payload does not fit below the GPU's memory"
+    with open(out, "wb") as h:
+        h.write(q(BUNDLE_MAGIC, len(parts), *(x for p in parts for x in p[:3])))
+        for o, _, _, f in parts: h.seek(o); h.write(Path(f).read_bytes())
+        h.truncate(off)
+
+def write_sd(o, fw, img):
+    """A one-partition FAT32 SD card image, made with mtools (no root needed)."""
+    (o / "config.txt").write_text(CONFIG)
+    src = [fw / n for n in ("start4.elf", "fixup4.dat", "bcm2711-rpi-4-b.dtb", "LICENCE.broadcom")]
+    src += [o / "config.txt", o / "malum.img", o / "macos15.bin"]
+    (o / "malum.img").write_bytes((o / "monitor.img").read_bytes())
+    size = up(sum(f.stat().st_size for f in src) + (48 << 20), 1 << 20); start = 1 << 20
+    with open(img, "wb") as h:
+        mbr = bytearray(512); struct.pack_into("<BBBBBBBBII", mbr, 446, 0x80, 0xFE, 0xFF, 0xFF, 0x0C, 0xFE, 0xFF, 0xFF, start // 512, size // 512); mbr[510:] = b"\x55\xaa"
+        h.write(mbr); h.truncate(start + size)
+    at = f"{img}@@{start}"
+    subprocess.run(["mformat", "-i", at, "-F", "-v", "MALUMPI4", "-T", str(size // 512), "-h", "255", "-s", "63", "-H", str(start // 512), "::"], check=True)
+    subprocess.run(["mcopy", "-i", at, *map(str, src), "::"], check=True)
+
 def main():
     ap = argparse.ArgumentParser(); A = ap.add_argument
     A("--kc", type=Path, required=True); A("--dt", type=Path, required=True); A("--out", type=Path, default=HERE / "build")
     A("--ramdisk", type=Path); A("--trustcache", type=Path); A("--cpus", type=int, default=1)
-    A("--ram-top", type=lambda s: int(s, 0), default=0x80000000); A("--freq", type=int, default=62500000)
+    A("--ram-top", type=lambda s: int(s, 0), default=0x80000000); A("--freq", type=int, default=54000000)
     A("--cmdline", default="debug=0x14e serial=3 -v -noprogress keepsyms=1 rd=md0")
     A("--qemu", default="qemu-system-aarch64"); A("--run", type=int, default=0); A("--qemu-args", default="")
     A("--reuse", action="store_true", help="keep the kernel translated by a previous run")
+    A("--bundle", action="store_true", help="boot QEMU from the SD card payload instead of preloaded memory")
+    A("--sd", type=Path, help="write an SD card image"); A("--firmware", type=Path, help="directory with start4.elf, fixup4.dat, the Pi 4 .dtb")
     a = ap.parse_args(); o = a.out; o.mkdir(parents=True, exist_ok=True)
     if not (a.reuse and (o / "kernel.img").exists()):
         subprocess.run([sys.executable, HERE / "xlate/xlate.py", a.kc, o], check=True)
@@ -83,7 +124,7 @@ def main():
     struct.pack_into("<Q", ba, 0x478, mem); (o / "bootargs.bin").write_bytes(ba)
     d = dict(GUEST_PA=GUEST_PA, GUEST_SIZE=a.ram_top - GUEST_PA, HVCTAB_PA=HVCTAB_PA, SHADOW_PA=SHADOW_PA, SHADOW_SIZE=SHADOW_SIZE,
              MON_END=SHADOW_PA + SHADOW_SIZE, STUB_PA=stub_pa, STUB_VA=LINK_VA + kc, STUB_SIZE=st, VGIC_PA=VGIC_PA,
-             KENTRY_PA=KC_PA + ENTRY_VA - LINK_VA, BOOTARGS_PA=ba_pa, BUILD_EPOCH=int(time.time()))
+             BUNDLE_PA=BUNDLE_PA, BUNDLE_MAGIC=BUNDLE_MAGIC, KENTRY_PA=KC_PA + ENTRY_VA - LINK_VA, BOOTARGS_PA=ba_pa, BUILD_EPOCH=int(time.time()))
     (o / "layout.h").write_text("".join(f"#define {k} {v:#x}ULL\n" for k, v in d.items()))
     X = "aarch64-linux-gnu-"
     subprocess.run([X + "gcc", "-O2", "-Wall", "-Wextra", "-Wno-misleading-indentation", "-Wno-unused-parameter", "-ffreestanding", "-nostdlib", "-fno-stack-protector", "-fno-pic", "-no-pie",
@@ -91,8 +132,11 @@ def main():
                     "-I", o, "-T", HERE / "el2/link.ld", "-Wl,--no-warn-rwx-segments,--build-id=none", *sorted((HERE / "el2").glob("*.[cS]")), "-o", o / "monitor.elf", "-lgcc"], check=True)
     subprocess.run([X + "objcopy", "-O", "binary", o / "monitor.elf", o / "monitor.img"], check=True)
     files += [(o / "kernel.img", KC_PA), (o / "stubs.bin", stub_pa), (o / "dt.bin", dt_pa), (o / "bootargs.bin", ba_pa), (o / "hvctab.bin", HVCTAB_PA)]
+    if a.sd or a.bundle: write_bundle(files, o / "macos15.bin")
+    if a.sd: write_sd(o, a.firmware, a.sd)
+    if a.bundle: files = [(o / "macos15.bin", BUNDLE_PA)]
     (o / "loadmap.txt").write_text("".join(f"{pa:#x} {Path(f).name}\n" for f, pa in sorted(files, key=lambda t: t[1])))
-    cmd = [a.qemu, "-M", "raspi4b", "-m", "2G", "-smp", "4", "-display", "none", "-serial", "stdio", "-monitor", "none", "-kernel", str(o / "monitor.img")]
+    cmd = [a.qemu, "-M", "raspi4b", "-m", "2G", "-smp", "4", "-global", f"cortex-a72-arm-cpu.cntfrq={a.freq}", "-display", "none", "-serial", "stdio", "-monitor", "none", "-kernel", str(o / "monitor.img")]
     for f, pa in files: cmd += ["-device", f"loader,file={f},addr={pa:#x},force-raw=on"]
     cmd += a.qemu_args.split()
     (o / "qemu.cmd").write_text(shlex.join(cmd) + "\n")

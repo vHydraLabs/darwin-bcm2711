@@ -4,7 +4,7 @@
 static volatile u32 the_lock, serving; static volatile u64 cpu_entry[4], cpu_ctx[4];
 void secondary_entry(void);
 
-void putch(char c) { while (MMIO(UART + 0x18) & 1 << 5); MMIO(UART) = (u8)c; }
+void putch(char c) { while (MMIO(UART + 0x18) & 1 << 5); MMIO(UART) = (u8)c; con_putc(c); }
 void puts_(const char *s) { while (*s) { if (*s == '\n') putch('\r'); putch(*s++); } }
 void hex(u64 v) { puts_("0x"); int on = 0; for (int i = 60; i >= 0; i -= 4) { u32 d = v >> i & 15; if (d || on || !i) { on = 1; putch("0123456789abcdef"[d]); } } }
 void logkv(const char *k, u64 v) { putch(' '); puts_(k); putch('='); hex(v); }
@@ -64,6 +64,11 @@ static void trapped_sysreg(Frame *f, u64 esr) {
 static u64 mmio(Frame *f, u64 ipa, int wr, u32 bytes, u64 v) {
     static int warned;
     if (wr && bytes < 8) v &= (1ULL << 8 * bytes) - 1;
+    if (ipa >> 12 == UART >> 12) {                               /* XNU's serial port, mirrored on the display */
+        if (!wr) return MMIO(ipa & ~3ULL);
+        MMIO(ipa & ~3ULL) = v; if (ipa == UART) con_putc(v);
+        return v;
+    }
     if (!gic_mmio(ipa, wr, &v)) { v = 0; if (warned++ < 40) { LOG("[mon] unmapped"); logkv(wr ? "write" : "read", ipa); logkv("pc", f->elr); LOG("\n"); } }
     return v;
 }
@@ -138,9 +143,10 @@ void handle_sync(Frame *f) {
 }
 
 void el2_main(u64 c) {
-    if (c == 0) { MMIO(UART + 0x2c) = 0x70; MMIO(UART + 0x30) = 0x301; LOG("\n[mon] malum-pi4 monitor, EL2"); logkv("midr", RD(midr_el1)); logkv("mmfr0", RD(id_aa64mmfr0_el1)); logkv("cntfrq", RD(cntfrq_el0)); LOG("\n"); }
+    if (c == 0) board_early();
     /* XNU's reset code runs with its MMU off; HCR_EL2.DC keeps those accesses cacheable and coherent. */
     mmu_init_cpu(c);
+    if (c == 0) { con_start(); LOG("\n[mon] malum-pi4 monitor, EL2"); logkv("midr", RD(midr_el1)); logkv("mmfr0", RD(id_aa64mmfr0_el1)); logkv("cntfrq", RD(cntfrq_el0)); logkv("fb", fb_base); LOG("\n"); board_unpack(); }
     WR(cptr_el2, 0x33ff); WR(hstr_el2, 0); WR(mdcr_el2, 0); WR(cpacr_el1, 3 << 20); WR(vpidr_el2, RD(midr_el1)); WR(vmpidr_el2, 0x80000000 | c);
     gic_init_cpu(c); ISB();
     enter_guest(c ? cpu_entry[c] : KENTRY_PA, c ? cpu_ctx[c] : BOOTARGS_PA);

@@ -20,7 +20,12 @@ _start:
     b.hs 4f
     stp xzr, xzr, [x0], #16
     b 3b
-4:
+4:  adrp x0, _start                              /* drop stale cache lines over what was written uncached */
+    dc ivac, x0
+    add x0, x0, #64
+    cmp x0, x1
+    b.lo 4b + 4
+    dsb sy
 .global secondary_entry
 secondary_entry:
     mrs x19, mpidr_el1
