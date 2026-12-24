@@ -1,0 +1,108 @@
+/* A GICv3 for XNU on top of the Pi 4's GIC-400 (GICv2).
+ * EL2 acknowledges every physical interrupt, drops its priority, and keeps it active until XNU's EOI. */
+#include "mon.h"
+#define GICD 0xff841000ULL
+#define GICC 0xff842000ULL
+#define TIMER 27
+#define SR(op0, op1, n, m, op2) (((op0) & 1) << 14 | (op1) << 11 | (n) << 7 | (m) << 3 | (op2))
+#define QLEN 256
+static struct { u16 q[QLEN]; u32 head, tail, active, fiq, fiq_active, pmr, grp0, grp1, ctlr; } vc[4];
+
+static void update(u32 c) {
+    u64 h = RD(hcr_el2) & ~(3ULL << 6);
+    if (vc[c].head != vc[c].tail && !vc[c].active && vc[c].grp1 && vc[c].pmr) h |= 1 << 7;
+    if (vc[c].fiq && !vc[c].fiq_active && vc[c].grp0 && vc[c].pmr) h |= 1 << 6;
+    WR(hcr_el2, h); ISB();
+}
+void gic_init_cpu(u32 c) {
+    if (c == 0) {
+        MMIO(GICD) = 0;
+        u32 lines = ((MMIO(GICD + 4) & 31) + 1) * 32;
+        for (u32 i = 32; i < lines; i += 32) { MMIO(GICD + 0x180 + i / 8) = ~0u; MMIO(GICD + 0x80 + i / 8) = ~0u; }
+        for (u32 i = 32; i < lines; i += 4) { MMIO(GICD + 0x400 + i) = 0xa0a0a0a0; MMIO(GICD + 0x800 + i) = 0x01010101; }
+        MMIO(GICD) = 3;
+    }
+    MMIO(GICD + 0x80) = ~0u;
+    for (u32 i = 0; i < 32; i += 4) MMIO(GICD + 0x400 + i) = 0xa0a0a0a0;
+    MMIO(GICD + 0x180) = 0xffff0000; MMIO(GICD + 0x100) = 0xffff;
+    MMIO(GICC + 4) = 0xff; MMIO(GICC + 8) = 0;
+    MMIO(GICC) = 7 | 3 << 9;           /* both groups (the view decides which exist), AckCtl, split EOI/deactivate */
+    vc[c].head = vc[c].tail = vc[c].active = vc[c].fiq = vc[c].fiq_active = 0;
+    WR(cnthctl_el2, 3); WR(cntvoff_el2, 0);
+}
+void gic_irq(void) {
+    u32 c = cpuid();
+    for (int n = 0; n < 8; n++) {
+        u32 iar = MMIO(GICC + 0xc), id = iar & 0x3ff;
+        if (id >= 1020) break;
+        MMIO(GICC + 0x10) = iar;
+        if (id == TIMER) vc[c].fiq = 1;
+        else { vc[c].q[vc[c].tail % QLEN] = iar; vc[c].tail++; }
+    }
+    update(c);
+}
+int gic_sysreg(u32 k, int read, u64 *v) {
+    u32 c = cpuid();
+    switch (k) {
+    case SR(3, 0, 12, 8, 0): *v = 1023; if (vc[c].fiq && !vc[c].fiq_active) { vc[c].fiq_active = 1; *v = TIMER; } break;
+    case SR(3, 0, 12, 8, 1): if (vc[c].fiq_active) { vc[c].fiq = vc[c].fiq_active = 0; MMIO(GICC + 0x1000) = TIMER; } break;
+    case SR(3, 0, 12, 12, 0):
+        *v = 1023;
+        if (vc[c].head != vc[c].tail && !vc[c].active) { vc[c].active = vc[c].q[vc[c].head++ % QLEN] | 1u << 31; *v = vc[c].active & 0x3ff; }
+        break;
+    case SR(3, 0, 12, 12, 1): if (vc[c].active) { MMIO(GICC + 0x1000) = vc[c].active & 0x1fff; vc[c].active = 0; } break;
+    case SR(3, 0, 12, 11, 5): {
+        u32 id = *v >> 24 & 15, targets = *v >> 40 & 1 ? 1 << 24 : (u32)(*v & 15) << 16;
+        __asm__ volatile("dsb sy"); MMIO(GICD + 0xf00) = targets | 1 << 15 | id; break;
+    }
+    case SR(3, 0, 4, 6, 0): if (read) *v = vc[c].pmr; else vc[c].pmr = *v; break;
+    case SR(3, 0, 12, 12, 4): if (read) *v = vc[c].ctlr | 4 << 8; else vc[c].ctlr = *v & 3; break;
+    case SR(3, 0, 12, 12, 5): if (read) *v = 7; break;
+    case SR(3, 0, 12, 12, 6): if (read) *v = vc[c].grp0; else vc[c].grp0 = *v & 1; break;
+    case SR(3, 0, 12, 12, 7): if (read) *v = vc[c].grp1; else vc[c].grp1 = *v & 1; break;
+    case SR(3, 0, 12, 8, 3): case SR(3, 0, 12, 12, 3): if (read) *v = 0; break;
+    default: return 0;
+    }
+    update(c); return 1;
+}
+/* Distributor at VGIC_PA, four 128 KiB redistributors at +0x100000. */
+int gic_mmio(u64 ipa, int write, u64 *v) {
+    u64 o = ipa - VGIC_PA; u32 val = *v;
+    if (o < 0x10000) {
+        if (o == 0) { if (!write) *v = 0x37; return 1; }                               /* ARE, all groups on */
+        if (o == 4) { *v = (MMIO(GICD + 4) & 0x1f) | 9 << 19; return 1; }
+        if (o == 0xffe8) { *v = 0x3b; return 1; }
+        if (o >= 0x6000 && o < 0x8000) {
+            u32 id = (o - 0x6000) / 8;
+            if (o & 4 || id < 32) { if (!write) *v = 0; return 1; }
+            u64 a = GICD + 0x800 + (id & ~3u); u32 s = (id & 3) * 8, t = MMIO(a);
+            if (write) MMIO(a) = (t & ~(0xffu << s)) | (1u << (val & 3)) << s;
+            else { t = t >> s & 0xff; *v = t ? __builtin_ctz(t) : 0; }
+            return 1;
+        }
+        if (o >= 0x80 && o < 0xd00 && !(o >= 0x800 && o < 0xc00)) { if (write) MMIO(GICD + o) = val; else *v = MMIO(GICD + o); return 1; }
+        if (!write) *v = 0;
+        return 1;
+    }
+    if (o >= 0x100000 && o < 0x180000) {
+        u32 cpu = (o - 0x100000) >> 17, r = o & 0x1ffff;
+        if (r == 8) { *v = cpu << 8 | (cpu == 3) << 4 | (u64)cpu << 32; return 1; }
+        if (r == 0xc) { *v = cpu; return 1; }
+        if (r == 0xffe8) { *v = 0x3b; return 1; }
+        if (r >= 0x10080 && r < 0x10c08) {
+            /* Banked in GICv2: valid for the CPU doing the access. The group and SGI enables stay ours. */
+            u32 d = r - 0x10000;
+            if (d == 0x80) { if (!write) *v = 0x81ffffff; return 1; }
+            if (write) { if (d == 0x180) val &= 0xffff0000; MMIO(GICD + d) = val; } else *v = MMIO(GICD + d);
+            return 1;
+        }
+        if (!write) *v = 0;
+        return 1;
+    }
+    if (o >= 0x1f0000 && o < 0x1f1000) {                       /* PL031 clock: the Pi has none; seconds since the build */
+        u32 r = o & 0xfff; static const u8 id[8] = {0x31, 0x10, 0x04, 0, 0x0d, 0xf0, 0x05, 0xb1};
+        if (!write) *v = r == 0 ? BUILD_EPOCH + RD(cntpct_el0) / RD(cntfrq_el0) : r == 0xc ? 1 : r >= 0xfe0 ? id[(r - 0xfe0) / 4] : 0;
+        return 1;
+    }
+    return 0;
+}
