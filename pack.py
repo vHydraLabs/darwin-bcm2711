@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 import argparse, os, shlex, shutil, struct, subprocess, sys, time, zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 HERE = Path(__file__).resolve().parent; sys.path.insert(0, str(HERE / "xlate"))
 from appledt import DeviceTree
@@ -15,7 +16,8 @@ LINK_VA, KC_PA = 0xFFFFFE0007004000, 0x41004000          # equal modulo 32 MiB (
 PHYS_BASE = KC_PA - 0x100000; VIRT_BASE = LINK_VA - 0x100000
 GUEST_PA = 0x40000000
 HVCTAB_PA, SHADOW_PA, SHADOW_SIZE = 0x400000, 0x10000000, 0x08000000
-BUNDLE_PA, BUNDLE_MAGIC = 0x20000000, 0x33345049504D4C4D
+BUNDLE_PA, BUNDLE_END, BUNDLE_MAGIC = 0x20000000, 0x3B000000, 0x34345049504D4C4D
+LOG_PA, SCRATCH_PA, CHUNK = 0x18000000, 0x18800000, 0x40000        # monitor memory between the shadow pool and the payload
 VGIC_PA, IO_BASE = 0xFC800000, 0xFC000000
 ENTRY_VA = 0xFFFFFE0007D82488
 CONFIG = """# macOS 15.6.1 on a Raspberry Pi 4 (2 GB or more)
@@ -74,17 +76,23 @@ def device_tree(raw, a, mem_size, freq, rd, tc):
     return dt.serialize()
 
 def write_bundle(files, out):
-    """One file for the firmware to load at BUNDLE_PA; the monitor copies its parts into place."""
-    off, parts, crc = 4096, [], []
+    """The file the firmware loads at BUNDLE_PA: two identical images (format: el2/board.c), so one bad block does no harm."""
+    parts, table, body, checks = [], [], bytearray(), []; base = 0x10000
+    def packed(d):
+        z = zlib.compressobj(6, zlib.DEFLATED, -15); return z.compress(d) + z.flush()
     for f, pa in files:
-        d = Path(f).read_bytes(); d += bytes(-len(d) % 4096); parts.append((off, pa, Path(f).stat().st_size, d)); off += len(d)
-        crc += [zlib.crc32(d[i:i + 4096]) for i in range(0, len(d), 4096)]
-    end = up(off + 4 * len(crc), 4096); assert BUNDLE_PA + end <= 0x3B000000, "payload does not fit below the GPU's memory"
-    checks = [(o + a, pa + a, up(n, 8)) for o, pa, size, d in parts for a, n in constant(pa, size, d)]
-    with open(out, "wb") as h:
-        h.write(q(BUNDLE_MAGIC, len(parts), int(time.time()), off, len(checks), end, 0, 0, *(x for p in parts for x in p[:3]), *(x for c in checks for x in c)))
-        for o, _, _, d in parts: h.seek(o); h.write(d)
-        h.write(struct.pack(f"<{len(crc)}I", *crc)); h.truncate(end)
+        d = Path(f).read_bytes(); size = len(d); d += bytes(-len(d) % 4096); parts.append((pa, size, len(table)))
+        checks += [(pa + a, n) for a, n in constant(pa, size, d)]
+        raw = [d[i:i + CHUNK] for i in range(0, len(d), CHUNK)]
+        with ThreadPoolExecutor() as ex:                 # zlib releases the GIL
+            for r, z in zip(raw, ex.map(packed, raw)):
+                table.append(struct.pack("<4I", (base + len(body)) // 16, len(z), zlib.crc32(z), zlib.crc32(r))); body += z + bytes(-len(z) % 16)
+    t = b"".join(table); assert 4096 + len(t) <= base
+    size = up(base + len(body), 1 << 20); assert BUNDLE_PA + 2 * size <= BUNDLE_END, "payload does not fit below the GPU's memory"
+    h = bytearray(4096); v = q(BUNDLE_MAGIC, len(parts), int(time.time()), len(table), 4096, size, len(checks), 0, zlib.crc32(t), *[0] * 7, *(x for p in parts for x in p), *(x for c in checks for x in c))
+    h[:len(v)] = v; h[56:64] = q(zlib.crc32(bytes(h)))
+    image = (bytes(h) + t).ljust(base, b"\0") + body; image = image.ljust(size, b"\0")
+    Path(out).write_bytes(image + image)
 
 def constant(pa, size, d):
     """The byte ranges of a part that neither XNU nor the monitor may modify: kernel text, stubs, device tree."""
@@ -135,7 +143,7 @@ def main():
     struct.pack_into("<Q", ba, 0x478, mem); (o / "bootargs.bin").write_bytes(ba)
     d = dict(GUEST_PA=GUEST_PA, GUEST_SIZE=a.ram_top - GUEST_PA, HVCTAB_PA=HVCTAB_PA, SHADOW_PA=SHADOW_PA, SHADOW_SIZE=SHADOW_SIZE,
              MON_END=SHADOW_PA + SHADOW_SIZE, STUB_PA=stub_pa, STUB_VA=LINK_VA + kc, STUB_SIZE=st, VGIC_PA=VGIC_PA,
-             BUNDLE_PA=BUNDLE_PA, BUNDLE_MAGIC=BUNDLE_MAGIC, KENTRY_PA=KC_PA + ENTRY_VA - LINK_VA, BOOTARGS_PA=ba_pa)
+             BUNDLE_PA=BUNDLE_PA, BUNDLE_END=BUNDLE_END, LOG_PA=LOG_PA, SCRATCH_PA=SCRATCH_PA, BUNDLE_MAGIC=BUNDLE_MAGIC, KENTRY_PA=KC_PA + ENTRY_VA - LINK_VA, BOOTARGS_PA=ba_pa)
     (o / "layout.h").write_text("".join(f"#define {k} {v:#x}ULL\n" for k, v in d.items()))
     X = "aarch64-linux-gnu-"; pre = HERE / "prebuilt"
     if not shutil.which(X + "gcc"):                      # no cross compiler (a Mac, for example): use the monitor built for this layout

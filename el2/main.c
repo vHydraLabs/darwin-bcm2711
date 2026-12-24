@@ -25,7 +25,7 @@ static void dump(Frame *f, const char *why) {
 volatile u32 probing;                                            /* 1: skip a faulting access in EL2, 2: it faulted */
 void handle_fatal(Frame *f) { if (probing) { probing = 2; f->elr += 4; return; } dump(f, "fault in EL2"); for (;;) __asm__ volatile("wfe"); }
 void handle_serror(Frame *f) { dump(f, "SError"); }
-void handle_irq(Frame *f) { (void)f; gic_irq(); }
+void handle_irq(Frame *f) { gic_irq(f); }
 
 static void hypercall(Frame *f) {
     u64 fn = f->x[0], r = ~0ULL;
@@ -43,8 +43,7 @@ static void hypercall(Frame *f) {
     case 0x84000008: LOG("[mon] SYSTEM_OFF\n"); /* fallthrough */
     case 0x84000009:
         /* Stay here instead of looping, so that a panic can be read on the screen. */
-        LOG("\n[mon] macOS asked to restart (see above for the reason).\n"); board_diagnose();
-        for (;;) __asm__ volatile("wfi");
+        LOG("\n[mon] macOS asked to restart (see above for the reason).\n"); board_diagnose(); board_halt();
     case 0xc1000000 ... 0xc1000006: case 0xc10000f0:            /* paravirtual PAC keys: nothing to hold; XNU needs x4 kept */
         r = 0; break;
     default: break;
@@ -124,6 +123,9 @@ void handle_sync(Frame *f) {
             /* XNU may already have retired this page and left the TLB entry for later: run it again so that it faults. */
             if (!pa) mmu_forget(pc);
             int r = pa ? emulate(f, w, 1, pc, spsr) : 1;
+            /* A valid instruction reported as undefined: the CPU fetched something older. Clean the page and run it again, once. */
+            static u64 again; static u32 stale;
+            if (!r && w && again != pc) { again = pc; if (stale++ < 20) { LOG("[mon] stale code?"); logkv("pc", pc); logkv("insn", w); LOG("\n"); } mmu_refetch(pa); r = 1; }
             if (r == 1) { f->elr = RD(elr_el1); f->spsr = RD(spsr_el1); }
             else if (!r) {                                       /* not ours: let XNU deliver SIGILL */
                 static int n; if (n++ < 60) { LOG("[mon] EL0 undefined"); logkv("insn", w); logkv("pc", pc); logkv("pa", pa); logkv("ttbr0", mmu_sysreg_read(R_TTBR0)); LOG("\n"); if (n < 4) { dump(f, "user registers"); user_stack(f->x[29], pc); } }
@@ -146,7 +148,7 @@ void el2_main(u64 c) {
     if (c == 0) board_early();
     /* XNU's reset code runs with its MMU off; HCR_EL2.DC keeps those accesses cacheable and coherent. */
     mmu_init_cpu(c);
-    if (c == 0) { con_start(); LOG("\n[mon] malum-pi4 v3 monitor, EL2"); logkv("midr", RD(midr_el1)); logkv("mmfr0", RD(id_aa64mmfr0_el1)); logkv("cntfrq", RD(cntfrq_el0)); logkv("fb", fb_base); board_status(); if (!board_unpack()) LOG("[mon] no payload, or it is from another version\n"); }
+    if (c == 0) { con_start(); LOG("\n[mon] malum-pi4 v4 monitor, EL2"); logkv("midr", RD(midr_el1)); logkv("mmfr0", RD(id_aa64mmfr0_el1)); logkv("cntfrq", RD(cntfrq_el0)); logkv("fb", fb_base); logkv("w", fb_w); logkv("h", fb_h); board_status(); if (!board_unpack()) { LOG("[mon] macos15.bin is missing, damaged, or from another version: copy both files again\n"); board_halt(); } }
     WR(cptr_el2, 0x33ff); WR(hstr_el2, 0); WR(mdcr_el2, 0); WR(cpacr_el1, 3 << 20); WR(vpidr_el2, RD(midr_el1)); WR(vmpidr_el2, 0x80000000 | c);
     gic_init_cpu(c); ISB();
     enter_guest(c ? cpu_entry[c] : KENTRY_PA, c ? cpu_ctx[c] : BOOTARGS_PA);

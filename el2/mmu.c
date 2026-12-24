@@ -280,6 +280,7 @@ void mmu_tlbi(u32 op1, u32 crm, u32 op2, u64 a) {
     tlbi_dirty(); unlock();
 }
 
+void mmu_refetch(u64 pa) { pa &= ~0xfffULL; for (u64 a = pa; a < pa + PAGE; a += 64) __asm__ volatile("dc cvau, %0" ::"r"(a)); drop_icache(); }
 void mmu_forget(u64 va) { lock(); clear_spaces(va & ~0x3fffULL, 0x4000, 1, 0); tlbi_dirty(); unlock(); }
 
 /* ---- translation control registers ---- */
@@ -330,17 +331,18 @@ void mmu_init_cpu(u32 c) {
     if (c == 0) {
         for (u64 i = 0; i < 512; i++) {
             u64 a = i << 21, io = 0xc0000000ULL + a, uart = 0xfe200000ULL + (i << 12);
-            el2_low[i] = a | 3 << 8 | D_AF | 1 | (fb_base && a + 0x200000 > fb_base && a < fb_base + fb_size ? 2 << 2 | 1ULL << 54 : 0);
+            int fb = fb_base && a + 0x200000 > fb_base && a < fb_base + fb_size;
+            /* Map only RAM that exists and is ours: the CPU may read ahead anywhere it finds a mapping. Code: the first 2 MiB. */
+            el2_low[i] = fb ? a | 2 << 2 | 1ULL << 54 | 3 << 8 | D_AF | 1 : a < BUNDLE_END ? a | (i ? 1ULL << 54 : 0) | 3 << 8 | D_AF | 1 : 0;
             s2_uart[i] = uart == 0xfe201000 ? 0 : uart | S2_DEVICE | 2;
             /* The page-table walker reads the shadow tables through stage 2; the guest may not write them. */
-            s2_low[i] = a >= MON_END ? a | S2_NORMAL : a >= SHADOW_PA ? a | (S2_NORMAL & ~(2ULL << 6)) : 0;
-            s2_io[i] = io < 0xfc000000 ? io | S2_NORMAL : io == VGIC_PA || io == 0xff800000 ? 0 : io | S2_DEVICE;
-            el2_io[i] = io | (io < 0xfc000000 ? 0 : 1 << 2 | 1ULL << 54) | 3 << 8 | D_AF | 1;
+            s2_low[i] = a >= SHADOW_PA && a < MON_END ? a | (S2_NORMAL & ~(2ULL << 6)) : 0;
+            s2_io[i] = io < 0xfc000000 ? 0 : io == VGIC_PA || io == 0xff800000 ? 0 : io | S2_DEVICE;
+            el2_io[i] = io < 0xfc000000 ? 0 : io | 1 << 2 | 1ULL << 54 | 3 << 8 | D_AF | 1;
         }
         s2_io[(0xfe200000 - 0xc0000000) >> 21] = (u64)s2_uart | 3;
-        s2_l1[0] = (u64)s2_low | 3; s2_l1[1] = 0x40000000 | S2_NORMAL; s2_l1[2] = 0x80000000 | S2_NORMAL; s2_l1[3] = (u64)s2_io | 3;
-        for (u64 i = 4; i < 8; i++) s2_l1[i] = i << 30 | S2_NORMAL;
-        for (u64 i = 0; i < 8; i++) el2_l1[i] = i << 30 | 3 << 8 | D_AF | 1;
+        s2_l1[0] = (u64)s2_low | 3; s2_l1[1] = 0x40000000 | S2_NORMAL; s2_l1[3] = (u64)s2_io | 3;
+        el2_l1[1] = 0x40000000 | 1ULL << 54 | 3 << 8 | D_AF | 1;
         el2_l1[3] = (u64)el2_io | 3; el2_l1[0] = (u64)el2_low | 3;
     }
     el2_mmu_on((u64)el2_l1, 28 | 1 << 8 | 1 << 10 | 3 << 12 | 1 << 16 | 1ULL << 31 | 1 << 23, 0x4404ff);

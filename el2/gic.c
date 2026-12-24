@@ -4,6 +4,7 @@
 #define GICD 0xff841000ULL
 #define GICC 0xff842000ULL
 #define TIMER 27
+#define HEART 26 /* EL2's own timer */
 #define SR(op0, op1, n, m, op2) (((op0) & 1) << 14 | (op1) << 11 | (n) << 7 | (m) << 3 | (op2))
 #define QLEN 256
 static struct { u16 q[QLEN]; u32 head, tail, active, fiq, fiq_active, pmr, grp0, grp1, ctlr; } vc[4];
@@ -24,22 +25,25 @@ void gic_init_cpu(u32 c) {
     }
     MMIO(GICD + 0x80) = ~0u;
     for (u32 i = 0; i < 32; i += 4) MMIO(GICD + 0x400 + i) = 0xa0a0a0a0;
-    MMIO(GICD + 0x180) = 0xffff0000; MMIO(GICD + 0x100) = 0xffff;
+    MMIO(GICD + 0x180) = 0xffff0000; MMIO(GICD + 0x100) = 0xffff | (c ? 0 : 1u << HEART);
     MMIO(GICC + 4) = 0xff; MMIO(GICC + 8) = 0;
     MMIO(GICC) = 7 | 3 << 9;           /* both groups (the view decides which exist), AckCtl, split EOI/deactivate */
     vc[c].head = vc[c].tail = vc[c].active = vc[c].fiq = vc[c].fiq_active = 0;
     WR(cnthctl_el2, 3); WR(cntvoff_el2, 0);
+    if (!c) { WR(cnthp_tval_el2, RD(cntfrq_el0)); WR(cnthp_ctl_el2, 1); }
 }
-void gic_irq(void) {
-    u32 c = cpuid();
+void gic_irq(Frame *f) {
+    u32 c = cpuid(); int beat = 0;
     for (int n = 0; n < 8; n++) {
         u32 iar = MMIO(GICC + 0xc), id = iar & 0x3ff;
         if (id >= 1020) break;
         MMIO(GICC + 0x10) = iar;
-        if (id == TIMER) vc[c].fiq = 1;
+        if (id == HEART) { WR(cnthp_tval_el2, RD(cntfrq_el0)); ISB(); MMIO(GICC + 0x1000) = iar; beat = 1; }
+        else if (id == TIMER) vc[c].fiq = 1;
         else { vc[c].q[vc[c].tail % QLEN] = iar; vc[c].tail++; }
     }
     update(c);
+    if (beat) board_tick(f);
 }
 int gic_sysreg(u32 k, int read, u64 *v) {
     u32 c = cpuid();
@@ -93,7 +97,7 @@ int gic_mmio(u64 ipa, int write, u64 *v) {
             /* Banked in GICv2: valid for the CPU doing the access. The group and SGI enables stay ours. */
             u32 d = r - 0x10000;
             if (d == 0x80) { if (!write) *v = 0x81ffffff; return 1; }
-            if (write) { if (d == 0x180) val &= 0xffff0000; MMIO(GICD + d) = val; } else *v = MMIO(GICD + d);
+            if (write) { if (d == 0x180) val &= 0xffff0000 & ~(1u << HEART); MMIO(GICD + d) = val; } else *v = MMIO(GICD + d);
             return 1;
         }
         if (!write) *v = 0;

@@ -15,18 +15,19 @@ void putch(char c); void puts_(const char *s); void hex(u64 v); void logkv(const
 extern volatile u32 probing;
 void lock(void); void unlock(void);
 /* board.c */
-extern u64 fb_base, fb_size, build_epoch; void board_early(void); void con_start(void); void con_putc(u8 c); int board_unpack(void);
-void board_status(void); void board_diagnose(void); void board_watch(u8 c);
+extern u64 fb_base, fb_size, build_epoch; extern u32 fb_w, fb_h; void board_early(void); void con_start(void); void con_putc(u8 c); int board_unpack(void);
+void board_status(void); void board_diagnose(void); void board_watch(u8 c); void board_halt(void) __attribute__((noreturn)); void board_tick(Frame *f);
+u64 inflate(const u8 *in, u64 inlen, u8 *out, u64 cap);
 /* mmu.c */
 void mmu_init_cpu(u32 cpu); u64 mmu_sysreg_read(u32 reg); void mmu_sysreg_write(u32 reg, u64 v);
 enum { R_SCTLR, R_TTBR0, R_TTBR1, R_TCR };
 int mmu_abort(Frame *f, u64 esr, u64 va); void mmu_tlbi(u32 op1, u32 crm, u32 op2, u64 arg);
 /* guest VA -> PA with the rights of `el0`; returns 0 and a DFSC in *fsc on failure */
 u64 guest_va(u64 va, int write, int el0, u32 *fsc); u64 mmu_at(u64 va, u32 op2);
-void mmu_forget(u64 va);
+void mmu_forget(u64 va); void mmu_refetch(u64 pa);
 void inject_abort(Frame *f, u32 ec_low, u32 iss, u64 far, u64 pc, u64 spsr);
 /* gic.c */
-void gic_init_cpu(u32 cpu); void gic_irq(void); int gic_sysreg(u32 key, int read, u64 *v); int gic_mmio(u64 ipa, int write, u64 *v);
+void gic_init_cpu(u32 cpu); void gic_irq(Frame *f); int gic_sysreg(u32 key, int read, u64 *v); int gic_mmio(u64 ipa, int write, u64 *v);
 /* emul.c */
 int emulate(Frame *f, u32 w, int el0, u64 pc, u64 spsr); /* 1 done, 0 unknown, 2 abort already injected */
 void qget(u64 n, void *buf); void qput(u64 n, const void *buf);

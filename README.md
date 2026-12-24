@@ -7,8 +7,9 @@ Adaptación a la Raspberry Pi 4 (BCM2711, Cortex-A72) de la idea de
 
 **Todavía no hay escritorio.** En una Raspberry Pi 4 física, la primera versión arrancó el kernel y llegó a `launchd`, donde
 falló por la caché de instrucciones. La v2 lo corrige, pero en la
-placa se paró antes, por un dato dañado en memoria. La v3 comprueba cada bloque al arrancar y, si macOS falla, dice qué
-cambió; solo se ha probado en QEMU.
+placa se paró antes, por un dato dañado en memoria. La v3 encontró en la placa 8 bloques de 4 KB de `macos15.bin` que no
+llegaron intactos a la memoria; la causa aún no está confirmada. La v4 lleva los datos dos veces y usa los bloques buenos
+de cada copia, enseña con qué se dañaron los malos y muestra todo el registro por páginas. Solo se ha probado en QEMU.
 
 | Parte | Estado |
 |---|---|
@@ -42,10 +43,11 @@ compilan de nuevo; tras cambiar `el1/`, `el2/` o `xlate/patches.py`, ejecuta con
 
 ## Qué deberías ver
 
-Por HDMI, usa el puerto más cercano al USB-C. Tras el arranque del firmware y la carga de 265 MB sale
-`[mon] malum-pi4 monitor`, después `Darwin Kernel Version 24.6.0` y al final `enabling USB`.
+Por HDMI, usa el puerto más cercano al USB-C. Tras el arranque del firmware y la carga de 342 MB sale
+`[mon] malum-pi4 v4 monitor`, después `Darwin Kernel Version 24.6.0` y al final `enabling USB`.
 Por serie es lo mismo: 115200 baudios, GPIO 14 (TX), GPIO 15 (RX) y masa, a 3,3 V.
 
+Después de unos segundos parado, la pantalla repasa todo el registro página a página: un vídeo basta para leerlo entero.
 Si se para antes, las últimas líneas (una foto vale) dicen dónde. Las que empiezan por `[mon]` son del monitor.
 
 ## Cómo funciona

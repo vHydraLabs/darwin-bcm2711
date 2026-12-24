@@ -7,7 +7,8 @@
 #define UART 0xfe201000ULL
 #define COLS 256
 #define ROWS 80
-u64 fb_base, fb_size, build_epoch = 1766600000; static u32 fb_w, fb_h, fb_pitch, cols, rows, cx, cy, con_lock;
+u64 fb_base, fb_size, build_epoch = 1766600000; u32 fb_w, fb_h; static u32 fb_pitch, cols, rows, cx, cy, con_lock;
+void board_halt(void);
 u32 con_on; static u8 cell[ROWS][COLS];
 static u32 mb[40] __attribute__((aligned(64)));
 
@@ -68,9 +69,8 @@ void con_start(void) {                                                       /* 
     for (u32 y = 0; y < ROWS; y++) for (u32 x = 0; x < COLS; x++) cell[y][x] = ' ';
     cx = cy = 0; __asm__ volatile("dsb sy"); con_on = 1;
 }
-void con_putc(u8 c) {
-    if (!con_on) return;
-    while (__atomic_exchange_n(&con_lock, 1, __ATOMIC_ACQUIRE)) __asm__ volatile("yield");
+static int quiet_said;
+static void plot(u8 c) {
     if (c == '\r') cx = 0;
     else if (c == '\b') { if (cx) cx--; }
     else if (c == '\t') cx = (cx + 8) & ~7u;
@@ -82,32 +82,79 @@ void con_putc(u8 c) {
             for (u32 y = 0; y < rows; y++) for (u32 x = 0; x < cols; x++) draw(x, y, y + n < rows ? cell[y + n][x] : ' ');
         }
     }
-    __atomic_store_n(&con_lock, 0, __ATOMIC_RELEASE);
 }
 
-/* The payload, loaded by the firmware at BUNDLE_PA: u64 {magic, count, build time, offset of the CRC table, checks},
- * {offset, address, size} per part from h[8], then {offset, address, size} for regions that must never change.
- * There is one CRC-32 per 4 KiB of every part, so damage on the way here is found before XNU trips over it. */
+/* ---- the payload ----
+ * The firmware loads one file at BUNDLE_PA. It holds the same image twice, because cheap USB sticks do lose blocks: every
+ * chunk is compressed, has two CRCs, and is taken from whichever copy is intact.
+ * u64 header: 0 magic, 1 parts, 2 build time, 3 chunks, 4 chunk table offset, 5 image size, 6 fixed regions,
+ * 7 CRC of this page (with this field 0), 8 CRC of the chunk table; from 16 {address, size, first chunk} per part,
+ * then {address, size} per region that nobody may modify. Chunk: u32 {offset / 16, bytes, CRC packed, CRC unpacked}. */
+#define CHUNK 0x40000ULL
+typedef struct { u32 off, len, crc, raw; } Chunk;
+static u64 copyat[2], master; static int copies;      /* master: the copy whose header is good */
 static u64 up4k(u64 v) { return (v + 4095) & ~4095ULL; }
-static u64 *hdr(void) { return (u64 *)BUNDLE_PA; }
-static u32 crc4k(u64 a) {
-    u32 c = ~0u; u64 *p = (u64 *)a;
-    for (int i = 0; i < 512; i++) __asm__("crc32x %w0, %w0, %1" : "+r"(c) : "r"(p[i]));
+static u32 crc32(u64 a, u64 len) {
+    u32 c = ~0u;
+    for (; len >= 8; len -= 8, a += 8) __asm__("crc32x %w0, %w0, %1" : "+r"(c) : "r"(*(u64 *)a));
+    for (; len; len--, a++) __asm__("crc32b %w0, %w0, %w1" : "+r"(c) : "r"((u32)*(u8 *)a));
     return ~c;
 }
-static void drop_lines(u64 a, u64 len) { for (u64 e = a + len; a < e; a += 64) __asm__ volatile("dc civac, %0" ::"r"(a)); __asm__ volatile("dsb sy"); }
-static u32 verify(int copy) {
-    u64 *h = hdr(); u32 *crc = (u32 *)(BUNDLE_PA + h[3]), bad = 0;
-    for (u64 n = 0; n < h[1]; n++) {
-        u64 *p = h + 8 + 3 * n, a = copy ? p[1] : BUNDLE_PA + p[0];
-        for (u64 o = 0; o < p[2]; o += 4096) {
-            u32 want = *crc++;
-            if (crc4k(a + o) == want) continue;
-            if (bad++ < 6) { LOG(copy ? "[mon] BAD COPY" : "[mon] BAD DATA"); logkv("part", n); logkv("offset", o); logkv("at", a + o); drop_lines(a + o, 4096); LOG(crc4k(a + o) == want ? " (good on second read)\n" : "\n"); }
-        }
-    }
-    return bad;
+static void drop_lines(u64 a, u64 len) { u64 e = a + len; for (a &= ~63ULL; a < e; a += 64) __asm__ volatile("dc civac, %0" ::"r"(a)); __asm__ volatile("dsb sy"); }
+static int header_ok(u64 at) {
+    u64 *h = (u64 *)at; if (h[0] != BUNDLE_MAGIC) return 0;
+    u64 *t = (u64 *)SCRATCH_PA; for (int i = 0; i < 512; i++) t[i] = h[i];
+    t[7] = 0; if (crc32(SCRATCH_PA, 4096) != h[7]) return 0;
+    return h[5] < 0x1b000000 && crc32(at + h[4], h[3] * sizeof(Chunk)) == h[8];
 }
+/* Both copies are the same bytes, so where they differ shows what kind of damage it is: holes, zeroes, foreign data. */
+static void compare(u32 k) {
+    Chunk *t = (Chunk *)(master + ((u64 *)master)[4]) + k; u64 a = copyat[0] + (u64)t->off * 16, b = copyat[1] + (u64)t->off * 16, first = ~0ULL, last = 0, n = 0;
+    for (u64 i = 0; i + 8 <= t->len; i += 8) if (*(u64 *)(a + i) != *(u64 *)(b + i)) { if (!n++) first = i; last = i; }
+    if (!n) return;
+    LOG("[mon]   differs"); logkv("from", a + first); logkv("to", a + last + 8); logkv("words", n); LOG("\n");
+    for (int c = 0; c < 2; c++) { LOG(c ? "[mon]   copy 1:" : "[mon]   copy 0:"); for (int i = 0; i < 3; i++) logkv("", *(u64 *)((c ? b : a) + first + 8 * i)); LOG("\n"); }
+}
+static u32 told;
+/* Unpack chunk k to `to`; `quiet` for the second look after a panic. Returns 0 if no copy is usable. */
+static u32 repaired;
+static int unpack(u32 k, u64 to, u64 len, int quiet) {
+    for (int c = 0; c < copies; c++) {
+        Chunk *t = (Chunk *)(master + ((u64 *)master)[4]) + k; u64 src = copyat[c] + (u64)t->off * 16;
+        const char *why = 0;
+        if (crc32(src, t->len) != t->crc) why = "damaged on the USB stick/SD card";
+        else for (int tries = 0; tries < 3; tries++) {
+            if (inflate((u8 *)src, t->len, (u8 *)to, len) != len) { why = "does not unpack"; continue; }
+            drop_lines(to, len);                                             /* check what the RAM holds, not the cache */
+            if (crc32(to, len) == t->raw) { if (tries) { LOG("[mon] RAM ERROR, good after retry"); logkv("at", to); LOG("\n"); } if (c) repaired++; return 1; }
+            why = "RAM ERROR: memory does not keep what is written";
+        }
+        if (!quiet && told++ < 24) { LOG("[mon] BAD chunk"); logkv("copy", c); logkv("n", k); logkv("at", src); logkv("to", to); LOG(" "); LOG(why); LOG("\n"); compare(k); }
+    }
+    return 0;
+}
+int board_unpack(void) {
+    drop_lines(BUNDLE_PA, BUNDLE_END - BUNDLE_PA);
+    for (u64 a = BUNDLE_PA; a < BUNDLE_END && !master; a += 0x100000) if (*(u64 *)a == BUNDLE_MAGIC) {
+        if (header_ok(a)) master = a; else { LOG("[mon] damaged header"); logkv("at", a); LOG("\n"); }
+    }
+    if (!master) return 0;
+    u64 *h = (u64 *)master; copyat[0] = BUNDLE_PA; copyat[1] = BUNDLE_PA + h[5]; copies = 2; build_epoch = h[2];
+    LOG("[mon] payload"); logkv("header", master); logkv("chunks", h[3]); LOG("\n");
+    u32 bad = 0; u64 t0 = RD(cntpct_el0);
+    for (u64 n = 0; n < h[1]; n++) {
+        u64 *p = h + 16 + 3 * n, size = up4k(p[1]);
+        LOG("[mon] load"); logkv("to", p[0]); logkv("size", size); LOG("\n");
+        for (u64 o = 0; o < size; o += CHUNK) bad += !unpack(p[2] + o / CHUNK, p[0] + o, size - o < CHUNK ? size - o : CHUNK, 0);
+    }
+    __asm__ volatile("dsb ish\nic ialluis\ndsb ish\nisb");
+    LOG("[mon]"); logkv("seconds", (RD(cntpct_el0) - t0) / RD(cntfrq_el0)); logkv("repaired", repaired); logkv("lost", bad); LOG("\n");
+    if (bad) { LOG("[mon] macos15.bin did not arrive intact: copy it to the USB stick again, or use another stick.\n"); board_halt(); }
+    LOG("[mon] payload ok, starting macOS\n");
+    return 1;
+}
+
+/* ---- what went wrong ---- */
 void board_status(void) {
     static const u32 t[] = {32, 0, 0x30046, 4, 0, 0, 0, 0}, r[] = {32, 0, 0x10002, 4, 0, 0, 0, 0};
     for (int k = 0; k < 2; k++) {
@@ -119,53 +166,85 @@ void board_status(void) {
     }
     LOG("\n");
 }
-static int same_or_zero(u64 a, u64 b) { return a == b || !a; }             /* XNU wipes the random seed */
 /* After a panic: which of the data that nobody may change did change? */
 void board_diagnose(void) {
-    u64 *h = hdr(), *c = h + 8 + 3 * h[1]; u32 n = 0;
     LOG("\n[mon] status"); board_status();
-    if (h[0] != BUNDLE_MAGIC) return;
-    for (u64 k = 0; k < h[4]; k++, c += 3)
-        for (u64 o = 0; o < c[2]; o += 8) {
-            u64 want = *(u64 *)(BUNDLE_PA + c[0] + o), got = *(u64 *)(c[1] + o);
-            if (same_or_zero(got, want)) continue;
-            if (n++ < 10) { LOG("[mon] CHANGED"); logkv("at", c[1] + o); logkv("is", got); logkv("was", want); drop_lines((c[1] + o) & ~63ULL, 64); logkv("ram", *(u64 *)(c[1] + o)); LOG("\n"); }
+    if (copies) {
+        u64 *h = (u64 *)master, *c = h + 16 + 3 * h[1]; u32 n = 0;
+        for (u64 k = 0; k < h[6]; k++, c += 2)
+            for (u64 i = 0; i < h[1]; i++) {
+                u64 *p = h + 16 + 3 * i, size = up4k(p[1]); if (c[0] < p[0] || c[0] >= p[0] + size) continue;
+                for (u64 o = 0; o < size; o += CHUNK) {
+                    u64 len = size - o < CHUNK ? size - o : CHUNK, at = p[0] + o;
+                    if (at + len <= c[0] || at >= c[0] + c[1] || !unpack(p[2] + o / CHUNK, SCRATCH_PA, len, 1)) continue;
+                    for (u64 a = 0; a < len; a += 8) {
+                        u64 got = *(u64 *)(at + a), want = *(u64 *)(SCRATCH_PA + a);
+                        if (at + a < c[0] || at + a >= c[0] + c[1] || got == want || !got) continue;   /* XNU wipes the random seed */
+                        if (n++ < 10) { LOG("[mon] CHANGED"); logkv("at", at + a); logkv("is", got); logkv("was", want); drop_lines(at + a, 8); logkv("ram", *(u64 *)(at + a)); LOG("\n"); }
+                    }
+                }
+            }
+        LOG("[mon] changed words:"); logkv("n", n); LOG("\n");
+    }
+}
+/* The whole log, page after page, for whoever films the screen. Any new output goes back to the live view. */
+#define LOGMAX 0x400000u
+static u32 loglen, page; static u64 page_at, quiet_since; static int paging;
+static void show_page(void) {
+    const u8 *l = (u8 *)LOG_PA; u32 x = 0, y = 2, pages = 0; static u8 row[COLS];
+    /* Count the pages, then draw the wanted one. */
+    for (int pass = 0; pass < 2; pass++) {
+        u32 pg = 0; x = 0; y = 2;
+        if (pass) { if (page >= pages) page = 0; for (u32 r = 0; r < rows; r++) for (u32 c = 0; c < cols; c++) if (r < 2) draw(c, r, ' '); }
+        for (u32 i = 0; i <= loglen; i++) {
+            u8 c = i < loglen ? l[i] : '\n'; int nl = c == '\n';
+            if (c >= 32 && c < 127) { row[x++] = c; nl = x >= cols; }
+            if (!nl) continue;
+            if (pass && pg == page) { for (u32 k = 0; k < cols; k++) draw(k, y, k < x ? row[k] : ' '); }
+            x = 0; if (++y >= rows) { y = 2; pg++; }
         }
-    LOG("[mon] changed words:"); logkv("n", n); logkv("bad source blocks", verify(0));
-    LOG("\n[mon] Stopped. Take a photo of the whole screen, then unplug the Pi.\n");
+        if (!pass) pages = pg + (y > 2);
+        else if (page == pages - 1) for (; y < rows; y++) for (u32 k = 0; k < cols; k++) draw(k, y, ' ');
+    }
+    static const char t[] = "=== malum-pi4 LOG: film this. Page "; u32 p = 0;
+    for (; t[p]; p++) draw(p, 0, t[p]);
+    for (int k = 0; k < 2; k++) { u32 v = k ? pages : page + 1; draw(p++, 0, '0' + v / 100 % 10); draw(p++, 0, '0' + v / 10 % 10); draw(p++, 0, '0' + v % 10); if (!k) draw(p++, 0, '/'); }
+    page++;
+}
+static void live(void) {                                                     /* redraw the end of the log */
+    paging = 0; u32 i = loglen, n = 0; const u8 *l = (u8 *)LOG_PA;
+    while (i && n < rows - 12) if (l[--i] == '\n') n++;
+    for (u32 y = 0; y < rows; y++) for (u32 x = 0; x < cols; x++) draw(x, y, ' ');
+    cx = cy = 0; for (; i < loglen; i++) plot(l[i]);
+}
+void con_putc(u8 c) {
+    while (__atomic_exchange_n(&con_lock, 1, __ATOMIC_ACQUIRE)) __asm__ volatile("yield");
+    quiet_since = RD(cntpct_el0); quiet_said = 0;
+    if (con_on && loglen < LOGMAX) ((u8 *)LOG_PA)[loglen++] = c;
+    if (con_on) { if (paging) live(); else plot(c); }
+    __atomic_store_n(&con_lock, 0, __ATOMIC_RELEASE);
+}
+static void pager(u64 hz) {
+    u64 now = RD(cntpct_el0); if (!con_on) return;
+    if (!paging) { paging = 1; page = 0; page_at = 0; }
+    if (now - page_at > 4 * hz) { page_at = now; show_page(); }
+}
+/* Called about once a second whatever XNU does. When nothing has been printed for a while, say where the CPU is. */
+void board_tick(Frame *f) {
+    u64 hz = RD(cntfrq_el0), idle = RD(cntpct_el0) - quiet_since; static u32 said;
+    if (idle > 40 * hz && !quiet_said) {
+        if (said++ < 20) { LOG("\n[mon] quiet for 40 s"); logkv("pc", f->elr); logkv("lr", f->x[30]); logkv("spsr", f->spsr); logkv("sp", RD(sp_el1)); logkv("tpidr", RD(tpidr_el1)); LOG("\n"); }
+        quiet_said = 1; return;
+    }
+    if (quiet_said && idle > 15 * hz) pager(hz);
+}
+void board_halt(void) {
+    LOG("[mon] Stopped. Photograph this screen; in 25 s the whole log follows, page by page: film it. Then unplug the Pi.\n");
+    u64 hz = RD(cntfrq_el0), t = RD(cntpct_el0); while (RD(cntpct_el0) - t < 25 * hz) __asm__ volatile("yield");
+    for (;;) pager(hz);
 }
 void board_watch(u8 c) {                                                     /* XNU's early panics end here, without a reset call */
     static const char end[] = "MACH Reboot"; static u32 k;
     k = c == (u8)end[k] ? k + 1 : c == (u8)end[0];
-    if (k == sizeof end - 1) { board_diagnose(); for (;;) __asm__ volatile("wfi"); }
-}
-int board_unpack(void) {
-    u64 *h = hdr();
-    for (u64 a = BUNDLE_PA; a < BUNDLE_PA + 4096; a += 64) __asm__ volatile("dc ivac, %0" ::"r"(a));
-    DSB();
-    if (h[0] != BUNDLE_MAGIC) return 0;
-    build_epoch = h[2];
-    u64 end = BUNDLE_PA + h[5];
-    for (u64 a = BUNDLE_PA; a < end; a += 64) __asm__ volatile("dc ivac, %0" ::"r"(a));
-    DSB();
-    LOG("[mon] checking the payload\n");
-    u32 bad = verify(0);
-    if (bad) {
-        LOG("[mon]"); logkv("damaged blocks", bad); LOG("\n[mon] macos15.bin did not arrive intact: copy it to the USB stick again, or use another stick.\n[mon] Stopped. Take a photo of the screen.\n");
-        for (;;) __asm__ volatile("wfi");
-    }
-    for (u64 n = 0; n < h[1]; n++) {
-        u64 *p = h + 8 + 3 * n, s = BUNDLE_PA + p[0], d = p[1], len = (p[2] + 63) & ~63ULL;
-        LOG("[mon] load"); logkv("to", d); logkv("size", len); LOG("\n");
-        for (u64 i = 0; i < len; i += 64)
-            __asm__ volatile("ldp x9, x10, [%0]\nldp x11, x12, [%0, #16]\nldp x13, x14, [%0, #32]\nldp x15, x16, [%0, #48]\n"
-                "stp x9, x10, [%1]\nstp x11, x12, [%1, #16]\nstp x13, x14, [%1, #32]\nstp x15, x16, [%1, #48]"
-                ::"r"(s + i), "r"(d + i) : "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "memory");
-        if (p[2] & 4095) for (u64 i = len; i & 4095; i += 8) *(u64 *)(d + i) = 0;
-        DSB(); drop_lines(d, up4k(len));                                      /* to RAM: checked and used as RAM really holds it */
-    }
-    __asm__ volatile("dsb ish\nic ialluis\ndsb ish\nisb");
-    bad = verify(1); if (bad) { LOG("[mon]"); logkv("bad copies", bad); LOG("\n"); }
-    LOG("[mon] payload ok, starting macOS\n");
-    return 1;
+    if (k == sizeof end - 1) { board_diagnose(); board_halt(); }
 }
