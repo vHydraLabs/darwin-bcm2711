@@ -72,7 +72,9 @@ def device_tree(raw, a, mem_size, freq, rd, tc):
         p = f"/device-tree/cpus/cpu{i}"
         for k in ("timebase-frequency", "clock-frequency", "fixed-frequency"): dt.set(p, k, q(freq))
         dt.set(p, "state", b"waiting\0" if i else b"running\0")
-    if a.disk: dt.set_u32(C + "/asmb", "lp-sip1", 1); dt.put_u64(C + "/asmb", "lp-sip0", 0x2)     # like "csrutil authenticated-root disable" and "--without fs"
+    if a.disk:
+        for k in ("boot-uuid", "apfs-preboot-uuid"): dt.put(C, k, a.disk.encode() + b"\0")
+        dt.set_u32(C + "/asmb", "lp-sip1", 1); dt.put_u64(C + "/asmb", "lp-sip0", 0x2)     # like "csrutil authenticated-root disable" and "--without fs"
     io = "/device-tree/arm-io"
     dt.set(io, "ranges", q(0, IO_BASE, 0x100000000 - IO_BASE))
     dt.set(io + "/uart0", "reg", q(0xFE201000 - IO_BASE, 0x1000))
@@ -127,7 +129,7 @@ def write_sd(o, fw, img):
 def main():
     ap = argparse.ArgumentParser(); A = ap.add_argument
     A("--kc", type=Path, required=True); A("--dt", type=Path, required=True); A("--out", type=Path, default=HERE / "build")
-    A("--disk", action="store_true", help="boot from the second partition of the USB stick instead of the ramdisk")
+    A("--disk", metavar="UUID", help="boot from this APFS volume, on the second partition of the USB stick, instead of the ramdisk")
     A("--ramdisk", type=Path); A("--trustcache", type=Path); A("--cpus", type=int, default=1)
     A("--ram-top", type=lambda s: int(s, 0), default=0x80000000); A("--freq", type=int, default=54000000)
     A("--cmdline", default="debug=0x14e serial=3 -v -noprogress keepsyms=1 rd=md0")
@@ -166,7 +168,7 @@ def main():
     if os.environ.get("SAVE_PREBUILT"):
         for n in ("monitor.img", "layout.h"): shutil.copyfile(o / n, pre / n)
     table = (o / "hvctab.bin").read_bytes()[:4092]
-    (o / "hvctab.bin").write_bytes(table.ljust(4092, b"\0") + struct.pack("<I", a.disk))     # the last word turns the virtual disk on
+    (o / "hvctab.bin").write_bytes(table.ljust(4092, b"\0") + struct.pack("<I", bool(a.disk)))     # the last word turns the virtual disk on
     files += [(o / "kernel.img", KC_PA), (o / "stubs.bin", stub_pa), (o / "dt.bin", dt_pa), (o / "bootargs.bin", ba_pa), (o / "hvctab.bin", HVCTAB_PA)]
     if a.sd or a.bundle: write_bundle(files, o / "macos15.bin")
     if a.sd: write_sd(o, a.firmware, a.sd)
