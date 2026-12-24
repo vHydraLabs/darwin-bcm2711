@@ -11,7 +11,7 @@ extern const u8 kCFTypeDictionaryKeyCallBacks[], kCFTypeDictionaryValueCallBacks
 extern const Ref kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat;
 void *CFDictionaryCreateMutable(Ref, long, const void *, const void *); void CFDictionarySetValue(void *, Ref, Ref); Ref CFNumberCreate(Ref, long, const void *);
 void *IOSurfaceCreate(Ref); int IOSurfaceLock(void *, u32, u32 *); int IOSurfaceUnlock(void *, u32, u32 *); void *IOSurfaceGetBaseAddress(void *); u64 IOSurfaceGetBytesPerRow(void *);
-int IOMobileFramebufferGetMainDisplay(void **); int IOMobileFramebufferGetDisplaySize(void *, Size *); int IOMobileFramebufferSwapBegin(void *, int *);
+int IOMobileFramebufferGetMainDisplay(void **); int IOMobileFramebufferGetSecondaryDisplay(void **); int IOMobileFramebufferGetDisplaySize(void *, Size *); int IOMobileFramebufferSwapBegin(void *, int *);
 int IOMobileFramebufferSwapSetLayer(void *, int, void *, Rect, Rect, int); int IOMobileFramebufferSwapEnd(void *); int IOMobileFramebufferRequestPowerChange(void *, int);
 int dprintf(int, const char *, ...); int snprintf(char *, u64, const char *, ...); int sysctl(int *, u32, void *, u64 *, void *, u64); int sysctlbyname(const char *, void *, u64 *, void *, u64);
 void *malloc(u64); void free(void *); int usleep(u32); u64 clock_gettime_nsec_np(int); int strcmp(const char *, const char *); void *memcpy(void *, const void *, u64); u64 strlen(const char *);
@@ -78,7 +78,8 @@ static void frame(u32 tick) {
 }
 int main(void) {
     void *fb = 0, *s[2]; Size z = {0, 0}; int r = -1;
-    for (int i = 0; i < 60 && (r = IOMobileFramebufferGetMainDisplay(&fb)); i++) { if (!i) dprintf(2, "pi-screen: no display yet: %x\n", r); usleep(1000000); }
+    /* the main one is built in; HDMI counts as external */
+    for (int i = 0; i < 60 && (r = IOMobileFramebufferGetMainDisplay(&fb)) && (r = IOMobileFramebufferGetSecondaryDisplay(&fb)); i++) { if (!i) dprintf(2, "pi-screen: waiting for a display: %x\n", r); usleep(1000000); }
     if (r || !fb) { dprintf(2, "pi-screen: no display: %x\n", r); return 1; }
     r = IOMobileFramebufferGetDisplaySize(fb, &z); W = z.w; H = z.h; dprintf(2, "pi-screen: display %ux%u (%x)\n", W, H, r); if (!W || !H) return 1;
     k = W / 960 ? W / 960 : 1; wall = malloc((u64)W * H * 4); if (!wall) return 1;

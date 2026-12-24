@@ -11,7 +11,7 @@
 const u8 kCFTypeDictionaryKeyCallBacks[1], kCFTypeDictionaryValueCallBacks[1]; const Ref kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat;
 void *CFDictionaryCreateMutable(Ref a, long b, const void *c, const void *d) { return 0; } void CFDictionarySetValue(void *a, Ref b, Ref c) {} Ref CFNumberCreate(Ref a, long b, const void *c) { return 0; }
 void *IOSurfaceCreate(Ref a) { return 0; } int IOSurfaceLock(void *a, u32 b, u32 *c) { return 0; } int IOSurfaceUnlock(void *a, u32 b, u32 *c) { return 0; } void *IOSurfaceGetBaseAddress(void *a) { return 0; } u64 IOSurfaceGetBytesPerRow(void *a) { return 0; }
-int IOMobileFramebufferGetMainDisplay(void **a) { return 1; } int IOMobileFramebufferGetDisplaySize(void *a, Size *b) { return 1; } int IOMobileFramebufferSwapBegin(void *a, int *b) { return 1; }
+int IOMobileFramebufferGetMainDisplay(void **a) { return 1; } int IOMobileFramebufferGetSecondaryDisplay(void **a) { return 1; } int IOMobileFramebufferGetDisplaySize(void *a, Size *b) { return 1; } int IOMobileFramebufferSwapBegin(void *a, int *b) { return 1; }
 int IOMobileFramebufferSwapSetLayer(void *a, int b, void *c, Rect d, Rect e, int f) { return 1; } int IOMobileFramebufferSwapEnd(void *a) { return 1; } int IOMobileFramebufferRequestPowerChange(void *a, int b) { return 1; }
 int dprintf_(int a, const char *b, ...) { return 0; } u64 clock_gettime_nsec_np(int a) { return 83000000000; } int usleep(u32 a) { exit(0); }
 int sysctlbyname(const char *n, void *o, u64 *l, void *a, u64 b) { if (!strcmp(n, "hw.memsize")) *(u64 *)o = 4096ull << 20; else strcpy(o, strstr(n, "product") ? "15.6.1" : "24G90"); return 0; }
