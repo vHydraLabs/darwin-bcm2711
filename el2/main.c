@@ -45,8 +45,8 @@ static void hypercall(Frame *f) {
         MMIO(0xfe10001c) = 0x5a000000 | (fn == 0x84000008 ? 0x555 : 0) | 0x20; MMIO(0xfe100024) = 0x5a00000a;
         MMIO(0xfe10001c) = 0x5a000020;
         for (;;) __asm__ volatile("wfi");
-    case 0xc1000000 ... 0xc1000006: case 0xc10000f0:            /* paravirtual PAC keys: nothing to hold */
-        r = 0; f->x[1] = f->x[2] = f->x[3] = f->x[4] = 0; break;
+    case 0xc1000000 ... 0xc1000006: case 0xc10000f0:            /* paravirtual PAC keys: nothing to hold; XNU needs x4 kept */
+        r = 0; break;
     default: break;
     }
     f->x[0] = r;

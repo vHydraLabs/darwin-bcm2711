@@ -18,6 +18,7 @@ printf "bt %#lx\\n", *(unsigned long*)($f+8)
 set $f=*(unsigned long*)$f
 set $i=$i+1
 end
+info registers x0 x1 x2 x3 sp ESR_EL1 FAR_EL1 ELR_EL1 SPSR_EL1
 detach
 """
 open("/tmp/panic.gdb", "w").write(g)

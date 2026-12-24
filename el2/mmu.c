@@ -217,13 +217,27 @@ u64 mmu_at(u64 va, u32 op2) {
     return ((w.pa + (va & (w.size - 1))) & OA48) | attr << 56 | (w.desc >> 8 & 3) << 7 | 1 << 11;
 }
 
-/* ---- TLB maintenance ---- */
+/* ---- TLB maintenance ----
+ * Only entries the shadow really held can be in a TLB, so only those are invalidated. A cached poison entry is
+ * harmless: its fault leads to a fresh lookup. */
+#define NDIRTY 64
+static u64 dirty[NDIRTY]; static u32 ndirty;
+static void mark(u64 va) { if (ndirty < NDIRTY) dirty[ndirty] = va; ndirty++; }
+static void tlbi_dirty(void) {
+    if (ndirty > NDIRTY) tlbi_all();
+    else if (ndirty) {
+        DSB();
+        for (u32 i = 0; i < ndirty; i++) __asm__ volatile("tlbi vaae1is, %0" ::"r"(dirty[i] >> 12 & 0xfffffffffffULL));
+        __asm__ volatile("dsb ish\nisb");
+    }
+    ndirty = 0;
+}
 static void clear_va(Space *s, u64 va, u64 len) {
-    va &= VA47; int user = !s->priv;
+    u64 hi = s == &kspace ? 0xffffULL << 48 | 1ULL << 47 : 0; va &= VA47; int user = !s->priv;
     for (u64 end = va + len; va < end;) {
         u64 *e = shadow_slot(s, va, 3, 0);
-        if (e && (*e & 3) == 1) { *e = poison_entry(user, 2); }     /* 2 MiB block */
-        else if (e) { *e = poison_entry(user, 3); va += PAGE; continue; }
+        if (e && (*e & 3) == 1) { *e = poison_entry(user, 2); mark(hi | va); }     /* 2 MiB block */
+        else if (e) { if (*e != poison_entry(user, 3)) { *e = poison_entry(user, 3); mark(hi | va); } va += PAGE; continue; }
         va = (va & ~0x1fffffULL) + 0x200000;
     }
 }
@@ -247,7 +261,7 @@ void mmu_tlbi(u32 op1, u32 crm, u32 op2, u64 a) {
         u64 va = (u64)((s64)(a << 20) >> 8);
         clear_spaces(va & ~0x3fffULL, 0x4000, op2 & 2, asid);
     }
-    tlbi_all(); unlock();
+    tlbi_dirty(); unlock();
 }
 
 /* ---- translation control registers ---- */

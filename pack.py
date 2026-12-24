@@ -87,7 +87,7 @@ def main():
     (o / "layout.h").write_text("".join(f"#define {k} {v:#x}ULL\n" for k, v in d.items()))
     X = "aarch64-linux-gnu-"
     subprocess.run([X + "gcc", "-O2", "-Wall", "-Wextra", "-Wno-misleading-indentation", "-Wno-unused-parameter", "-ffreestanding", "-nostdlib", "-fno-stack-protector", "-fno-pic", "-no-pie",
-                    "-mcpu=cortex-a72", "-mgeneral-regs-only", "-mno-outline-atomics", "-mstrict-align", "-fno-tree-loop-distribute-patterns",
+                    "-mcpu=cortex-a72", "-mgeneral-regs-only", "-mno-outline-atomics", "-mstrict-align", "-fno-tree-loop-distribute-patterns", "-fno-omit-frame-pointer",
                     "-I", o, "-T", HERE / "el2/link.ld", "-Wl,--no-warn-rwx-segments,--build-id=none", *sorted((HERE / "el2").glob("*.[cS]")), "-o", o / "monitor.elf", "-lgcc"], check=True)
     subprocess.run([X + "objcopy", "-O", "binary", o / "monitor.elf", o / "monitor.img"], check=True)
     files += [(o / "kernel.img", KC_PA), (o / "stubs.bin", stub_pa), (o / "dt.bin", dt_pa), (o / "bootargs.bin", ba_pa), (o / "hvctab.bin", HVCTAB_PA)]
