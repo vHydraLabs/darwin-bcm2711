@@ -86,6 +86,7 @@ def write_bundle(files, out):
 def write_sd(o, fw, img):
     """A one-partition FAT32 SD card image, written directly: no mounting, no root, no extra tools."""
     (o / "config.txt").write_text(CONFIG)
+    shutil.copyfile(o / "monitor.img", o / "malum.img")     # for copying onto an existing card
     files = {n: (fw / n).read_bytes() for n in ("start4.elf", "fixup4.dat", "bcm2711-rpi-4-b.dtb", "LICENCE.broadcom")}
     files.update({"config.txt": CONFIG.encode(), "malum.img": (o / "monitor.img").read_bytes(), "macos15.bin": (o / "macos15.bin").read_bytes()})
     size = up(sum(map(len, files.values())) + (48 << 20), 1 << 20); start = 1 << 20
