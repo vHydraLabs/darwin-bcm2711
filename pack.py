@@ -62,7 +62,7 @@ def main():
     A("--kc", type=Path, required=True); A("--dt", type=Path, required=True); A("--out", type=Path, default=HERE / "build")
     A("--ramdisk", type=Path); A("--trustcache", type=Path); A("--cpus", type=int, default=1)
     A("--ram-top", type=lambda s: int(s, 0), default=0x80000000); A("--freq", type=int, default=62500000)
-    A("--cmdline", default="debug=0x14e serial=3 -v -noprogressonce keepsyms=1 rd=md0")
+    A("--cmdline", default="debug=0x14e serial=3 -v -noprogress keepsyms=1 rd=md0")
     A("--qemu", default="qemu-system-aarch64"); A("--run", type=int, default=0); A("--qemu-args", default="")
     A("--reuse", action="store_true", help="keep the kernel translated by a previous run")
     a = ap.parse_args(); o = a.out; o.mkdir(parents=True, exist_ok=True)

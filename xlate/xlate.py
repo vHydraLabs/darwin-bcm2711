@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse, struct, subprocess
 from pathlib import Path
 import numpy as np
+from patches import PATCHES, REPLACE
 
 KC_VA = 0xFFFFFE0007004000
 NOP = 0xD503201F
@@ -35,7 +36,8 @@ def one_to_one(w):
     if w == 0xD50330FF: return 0xD5033FDF                                  # SB -> ISB
     if w & 0xFFFFF0FF in (0xD503405F, 0xD503409F, 0xD503403F, 0xD500409F, 0xD500407F, 0xD503307F): return NOP  # DIT TCO SSBS PAN UAO
     if w & 0xFFFFFFE0 in (0xD51B42A0, 0xD51B42C0, 0xD51B42E0, 0xD5184260, 0xD5184280): return NOP
-    if w & 0xFFFFFFE0 in (0xD53B42A0, 0xD53B42C0, 0xD53B42E0, 0xD5384260, 0xD5384280): return 0xAA1F03E0 | w & 31
+    if w & 0xFFFFFFE0 == 0xD5384260: return 0xD2A00800 | w & 31               # MRS PAN: XNU panics unless it reads as set
+    if w & 0xFFFFFFE0 in (0xD53B42A0, 0xD53B42C0, 0xD53B42E0, 0xD5384280): return 0xAA1F03E0 | w & 31
     r = w & 0xFFFFFFE0                                                     # SMPRI, SMCR, SVCR, TPIDR2: no SME here
     if r in (0xD5181280, 0xD51812C0, 0xD51B4240, 0xD51BD0A0) or w & 0xFFFFF0FF == 0xD503407F: return NOP
     if r in (0xD5381280, 0xD53812C0, 0xD53B4240, 0xD53BD0A0): return 0xAA1F03E0 | w & 31
@@ -136,6 +138,12 @@ def undecodable(words):
     [t.start() for t in ts]; [t.join() for t in ts]
     return bad
 
+CRYPTO = [(0xFFFF0C00, 0x4E280800), (0xFFE08C00, 0x5E000000), (0xFFFF0C00, 0x5E280800), (0xBFE0FC00, 0x0EE0E000), (0xFFE0F000, 0xCE608000),
+          (0xFFFFFC00, 0xCEC08000), (0xFF808000, 0xCE000000), (0xFFE00000, 0xCE800000), (0x9FE0FC00, 0x0E809400)]
+def emulated(w):
+    """Undefined on the A72 but handled by el2/emul.c."""
+    return any(w & m == v for m, v in CRYPTO) or w & 0x3F200C00 == 0x19000000 or w & 0xFF200400 == 0xF8200400 or w >> 22 == 0xD5000000 >> 22
+
 def is_sys_hvc(w):
     """System instructions EL2 must see although an A72 can execute them."""
     if w & 0xFFC00000 != 0xD5000000: return False
@@ -160,6 +168,10 @@ def main():
         p += s
     va, _, fo, fz = seg["__TEXT_EXEC"]; stub_va = KC_VA + len(kc)
     if len(kc) & 0x3FFF: raise SystemExit("kernelcache is not page sized")
+    for at, old, new, what in PATCHES:
+        got, = struct.unpack_from("<I", kc, at - KC_VA)
+        if got != old: raise SystemExit(f"{what}: found {got:#010x} at {at:#x}, expected {old:#010x} (not 24G90?)")
+        struct.pack_into(f"<{len(new)}I", kc, at - KC_VA, *new)
     text = np.frombuffer(kc, "<u4", fz // 4, fo).copy()
     uniq = [int(x) for x in np.unique(text)]
     bad = undecodable(uniq)
@@ -172,17 +184,17 @@ def main():
         elif is_sys_hvc(w): act[w] = ("hvc", None)
         elif w in bad: act[w] = ("bad", None)
     keys = np.array(sorted(act), dtype="<u4"); hits = np.nonzero(np.isin(text, keys))[0]
-    badarr = np.isin(text, np.array(sorted(bad | {0}), dtype="<u4"))
-    known = np.array([w for w in act if act[w][0] != "bad"], dtype="<u4"); badarr &= ~np.isin(text, known)
+    # Constant tables sit between functions. A word that is neither an A72 instruction nor one we handle marks
+    # its surroundings as data, and data must stay as it is.
+    odd = np.isin(text, np.array(sorted(w for w in bad if (w not in act or act[w][0] == "bad") and not emulated(w)), dtype="<u4"))
     stubs = bytearray(); cnt = {"1:1": 0, "stub": 0, "hvc": 0, "data": 0}; idx = {}; census = {}
-    def emulated(w): return (w >> 24) in (0x4E, 0x5E, 0xCE, 0xD5, 0x0E, 0x6E, 0x2E, 0x1E, 0xD9, 0x99, 0x59, 0x19, 0xBA, 0x3A, 0xF8)
+    skipped = {}
     for i in hits.tolist():
         w = int(text[i]); k, r = act[w]
-        near = badarr[max(0, i - 2):i].any() or badarr[i + 1:i + 3].any()
-        if k == "bad":
-            if near and w >> 24 not in (0x4E, 0x5E, 0xCE) or not emulated(w): cnt["data"] += 1; continue
-            k = "hvc"
-        elif k == "stub" and near: cnt["data"] += 1; continue
+        if k == "bad" and not emulated(w): continue
+        certain = w >> 24 == 0xD5 or w in (0xD65F0BFF, 0xD65F0FFF, 0xD69F0BFF, 0xD69F0FFF) or w & 0xFFE0FC00 == 0x9AC03000
+        if not certain and odd[max(0, i - 6):i + 7].any(): cnt["data"] += 1; skipped[va + 4 * i] = w; continue
+        if k == "bad": k = "hvc"
         pc = va + 4 * i; cnt[k] += 1
         if k == "1:1": text[i] = r
         elif k == "stub":
@@ -202,10 +214,24 @@ def main():
     hook = [0xA9BF07E0, 0xD5385200, 0xD35AFC00, 0xB5000060, 0xA8C107E0, hvc(HVC_UNDEF), 0xA8C107E0]
     hook.append(branch(at + 4 * len(hook), target)); stubs += struct.pack(f"<{len(hook)}I", *hook)
     struct.pack_into("<I", kc, so, branch(slot, at))
+    code, entry = build_el1(a.outdir); stubs += bytes(-len(stubs) % 64); lib = stub_va + len(stubs); stubs += code
+    for fn, to, what in REPLACE:
+        struct.pack_into("<I", kc, fn - KC_VA, branch(fn, lib + entry[to] if isinstance(to, str) else to))
     (a.outdir / "kernel.img").write_bytes(kc); (a.outdir / "stubs.bin").write_bytes(stubs)
     (a.outdir / "hvctab.bin").write_bytes(struct.pack("<I", len(table)) + struct.pack(f"<{len(table)}I", *table))
+    (a.outdir / "skipped.txt").write_text("".join(f"{k:#x} {v:#010x}\n" for k, v in skipped.items()))
     print(f"vectors {vb:#x} first={first:#010x}\n{cnt}\nstubs {len(stubs)} bytes at {stub_va:#x}, hvc table {len(table)}")
     print("hvc by top byte", {hex(k): v for k, v in sorted(census.items())})
+
+def build_el1(out):
+    """Compile el1/*.c into one position-independent blob; returns it with the offsets of its functions."""
+    src = sorted((Path(__file__).resolve().parents[1] / "el1").glob("*.c")); elf = out / "el1.elf"; X = "aarch64-linux-gnu-"
+    subprocess.run([X + "gcc", "-O2", "-Wall", "-ffreestanding", "-nostdlib", "-fPIC", "-static", "-ffixed-x18", "-mgeneral-regs-only", "-mcpu=cortex-a72",
+                    "-mno-outline-atomics", "-fno-stack-protector", "-Wl,-Ttext=0,--build-id=none,-e,0", *src, "-o", elf], check=True)
+    if b" U " in subprocess.run([X + "nm", elf], capture_output=True, check=True).stdout: raise SystemExit("el1: undefined symbol")
+    subprocess.run([X + "objcopy", "-O", "binary", "-j", ".text", "-j", ".rodata", elf, out / "el1.bin"], check=True)
+    names = subprocess.run([X + "nm", elf], capture_output=True, text=True, check=True).stdout.split("\n")
+    return (out / "el1.bin").read_bytes(), {l.split()[2]: int(l.split()[0], 16) for l in names if " T " in l}
 
 def find_vectors(kc, va, fo, fz):
     """ExceptionVectorsBase: the adrp/add x0 right before `add x0,x0,x22; sub x0,x0,x23; msr vbar_el1,x0`."""
