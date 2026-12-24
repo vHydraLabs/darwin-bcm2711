@@ -100,8 +100,8 @@ static const struct { u32 at, n; u32 from[4], to[4]; const char *what; u32 ret; 
     /* SkyLight's WSSystemCanCompositeWithMetal waits 30 s for a Metal device and then aborts WindowServer. It now waits
        1 s and returns without setting its flag, which is how SkyLight chooses its software compositor. A GPU driver
        that is there in time is still used. */
-    {0x230, 3, {0xd2958001, 0xf2bf8461, 0xf2c000c1}, {0xd2994001, 0xf2a77341, 0xd503201f}},
-    {0x25c, 2, {0xb5000275, 0x52800028}, {0xb5000095, 0x52800028}, "WindowServer: software compositor when there is no Metal device"},
+    {0x230, 3, {0xd2958001, 0xf2bf8461, 0xf2c000c1}, {0xd2994001, 0xf2a77341, 0xd503201f}, 0, 0, 0, 0},
+    {0x25c, 2, {0xb5000275, 0x52800028}, {0xb5000095, 0x52800028}, "WindowServer: software compositor when there is no Metal device", 0, 0, 0},
     /* QuartzCore's framebuffer_pixel_format picks half floats (RGhA) for the chip number of a virtual machine, which is
        ours. Its software renderer cannot draw on those: BGRA. */
     {0x7d4, 3, {0xaa0003f4, 0x528d0833, 0x72aa48f3}, {0xaa0003f4, 0x528a4833, 0x72a848f3}, "WindowServer: BGRA pictures", 0x998, 0x52476841, 0x42475241},
