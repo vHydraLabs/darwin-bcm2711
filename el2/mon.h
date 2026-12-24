@@ -20,6 +20,7 @@ int usb_save(const u8 *log, u32 len);
 /* usb.c, vdisk.c */
 u64 usb_disk(void); int usb_rw(int write, u64 sector, u64 pa, u32 n); int usb_flush(void);
 void vdisk_init(void); int vdisk_mmio(u64 ipa, int wr, u32 bytes, u64 *v); void vdisk_status(void); void vdisk_debug(void);
+void vdisk_tick(void);
 void board_status(void); void board_diagnose(void); void board_watch(u8 c); void board_halt(void) __attribute__((noreturn)); void board_tick(Frame *f);
 u64 inflate(const u8 *in, u64 inlen, u8 *out, u64 cap);
 /* mmu.c */

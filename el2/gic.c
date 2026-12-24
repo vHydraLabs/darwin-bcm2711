@@ -48,7 +48,7 @@ void gic_irq(Frame *f) {
         else { vc[c].q[vc[c].tail % QLEN] = iar; vc[c].tail++; }
     }
     update(c);
-    if (beat) board_tick(f);
+    if (beat) { if (c == 0) vdisk_tick(); board_tick(f); }
 }
 int gic_sysreg(u32 k, int read, u64 *v) {
     u32 c = cpuid();
