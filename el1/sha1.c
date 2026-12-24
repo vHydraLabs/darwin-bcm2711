@@ -1,7 +1,7 @@
 /* SHA-1 for the A72, called in place of corecrypto's _AccelerateCrypto_SHA1_compress. */
 typedef unsigned int u32; typedef unsigned long u64;
 #define ROL(x, n) ((x) << (n) | (x) >> (32 - (n)))
-__attribute__((section(".text.sha1_compress"))) void sha1_compress(u32 *h, u64 blocks, const unsigned char *p) {
+void sha1_compress(u32 *h, u64 blocks, const unsigned char *p) {
     u32 w[16];
     for (; blocks; blocks--, p += 64) {
         u32 a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];

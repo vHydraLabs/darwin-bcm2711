@@ -10,6 +10,21 @@ PATCHES = [
     (0xFFFFFE000A04CFAC, PACIBSP, ret(0), "apfs _authenticate_root_hash -> 0"),
     # No Secure Enclave to supply the blob; without this the call waits forever.
     (0xFFFFFE0008AC27D0, PACIBSP, ret(2), "AppleImage4 __darwin_trap_ignition_get_blob -> ENOENT"),
+    # AppleKeyStore: nothing below can be answered without a Secure Enclave, and each call would wait forever.
+    (0xFFFFFE0008F793D4, PACIBSP, ret(0), "AppleKeyStore::secureRoot -> false"),
+    (0xFFFFFE0008F7544C, 0x52800022, (0x52800002,), "_xart_seed_call: do not wait for the function"),
+    (0xFFFFFE0008F754E4, 0x52800022, (0x52800002,), "_xart_seed_storage_call: do not wait"),
+    (0xFFFFFE0008F7557C, 0x52800022, (0x52800002,), "_xart_seed_status_call: do not wait"),
+    (0xFFFFFE0008F75614, 0x52800022, (0x52800002,), "_xart_locker_call: do not wait"),
+    # SECURITY: xART seeds stay in memory with an all-zero derivation key.
+    (0xFFFFFE000906B28C, PACIBSP, (RET,), "AppleVirtualPlatformXART::initialize_key -> nothing"),
+    (0xFFFFFE000906B424, PACIBSP, (RET,), "AppleVirtualPlatformXART::load -> nothing"),
+    (0xFFFFFE000906B798, PACIBSP, (RET,), "AppleVirtualPlatformXART::save -> nothing"),
+    # The platform expert stands in for the IOAESAccelerator that AppleImage4 only waits for, never uses here.
+    (0xFFFFFE0008AC6F48, 0x97E964B5, (0x97E956BA,), "AppleImage4 _kmod_expert_finalize: do not wait for an AES engine"),
+    # SECURITY: skips the secure-root check, whose callback waits for the Secure Enclave.
+    (0xFFFFFE00082CA3DC, 0x940C6388, (NOP,), "bsd_init: skip IOSecureBSDRoot"),
+    (0xFFFFFE0009ACF554, PACIBSP, ret(0), "AppleFairplayTextCrypter::start -> false (30 s wait each pass)"),
 ]
 
 # Whole functions replaced by one that needs no crypto extension: (function, replacement, note).
@@ -18,4 +33,5 @@ REPLACE = [
     (0xFFFFFE000A16DE80, 0xFFFFFE000A173700, "SHA256_compress -> corecrypto's arm64neon version"),
     (0xFFFFFE000A1850E0, 0xFFFFFE000A1699E0, "SHA512_compress_hwassist -> corecrypto's plain version"),
     (0xFFFFFE000A1AD5B0, "sha1_compress", "SHA1_compress -> el1/sha1.c"),
+    (0xFFFFFE0008F751BC, "hw_crypt", "AppleVPKeyStore _hw_crypt -> el1/hw_crypt.c"),
 ]
