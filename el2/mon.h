@@ -17,6 +17,9 @@ void lock(void); void unlock(void);
 /* board.c */
 extern u64 fb_base, fb_size, build_epoch; extern u32 fb_w, fb_h; void board_early(void); void con_start(void); void con_putc(u8 c); int board_unpack(void); int board_xhci_firmware(void);
 int usb_save(const u8 *log, u32 len);
+/* usb.c, vdisk.c */
+u64 usb_disk(void); int usb_rw(int write, u64 sector, u64 pa, u32 n); int usb_flush(void);
+void vdisk_init(void); int vdisk_mmio(u64 ipa, int wr, u32 bytes, u64 *v); void vdisk_status(void); void vdisk_debug(void);
 void board_status(void); void board_diagnose(void); void board_watch(u8 c); void board_halt(void) __attribute__((noreturn)); void board_tick(Frame *f);
 u64 inflate(const u8 *in, u64 inlen, u8 *out, u64 cap);
 /* mmu.c */
@@ -28,7 +31,7 @@ u64 guest_va(u64 va, int write, int el0, u32 *fsc); u64 mmu_at(u64 va, u32 op2);
 void mmu_forget(u64 va); void mmu_refetch(u64 pa);
 void inject_abort(Frame *f, u32 ec_low, u32 iss, u64 far, u64 pc, u64 spsr);
 /* gic.c */
-void gic_init_cpu(u32 cpu); void gic_irq(Frame *f); int gic_sysreg(u32 key, int read, u64 *v); int gic_mmio(u64 ipa, int write, u64 *v);
+void gic_init_cpu(u32 cpu); void gic_irq(Frame *f); int gic_sysreg(u32 key, int read, u64 *v); int gic_mmio(u64 ipa, int write, u64 *v); void gic_msi(u32 id); void gic_debug(void);
 /* emul.c */
 int emulate(Frame *f, u32 w, int el0, u64 pc, u64 spsr); /* 1 done, 0 unknown, 2 abort already injected */
 void qget(u64 n, void *buf); void qput(u64 n, const void *buf);

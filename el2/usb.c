@@ -8,8 +8,8 @@ typedef struct { u32 a, b, c, d; } Trb;
 typedef struct { Trb *t; u32 i, cycle; } Ring;
 typedef struct { u32 slot, speed, route, port, depth, mps0, hub; u32 *in, *out; Ring ep0, bin, bout; u32 ein, eout; } Dev;
 static u64 x, op, rt, db; static u32 brk_, ctxsz, nports, ndev; static u64 *dcbaa; static Ring cmd; static Trb *ev; static u32 evi, evc;
-static Dev devs[12]; static u8 *buf; static u32 tag; static const char *step; static u32 lastcode;
-static u32 part, spc, fatlba, datalba, logclus, logsize; static Dev *disk;
+static Dev devs[12]; static u8 *buf, *big; static u32 tag; static const char *step; static u32 lastcode;
+static u32 p2, p2n, part, spc, fatlba, datalba, logclus, logsize; static Dev *disk;
 
 static u64 ms(void) { return RD(cntpct_el0) / (RD(cntfrq_el0) / 1000); }
 static void wait_ms(u32 n) { u64 t = ms(); while (ms() - t <= n) __asm__ volatile("yield"); }
@@ -120,6 +120,7 @@ static int ready(Dev *d) {
 static int find_log(Dev *d) {
     say("reading the partition"); if (!rw(d, 0, 0, buf, 1) || le16(buf + 510) != 0xaa55) return 0;
     if (buf[450] != 0x0c && buf[450] != 0x0b) return say("no FAT32 partition");
+    p2 = 0; if (buf[466] == 0xaf) { p2 = le32(buf + 470); p2n = le32(buf + 474); }
     part = le32(buf + 454); if (!rw(d, 0, part, buf, 1)) return 0;
     if (le16(buf + 510) != 0xaa55 || le16(buf + 11) != 512 || !buf[13] || le16(buf + 22)) return say("no FAT32 file system");
     spc = buf[13]; fatlba = part + le16(buf + 14); datalba = fatlba + buf[16] * le32(buf + 36);
@@ -164,7 +165,8 @@ static int storage(Dev *d, u32 total) {                                      /* 
     }
     say("configuring the stick");
     if (command((u64)ic, 12 << 10 | d->slot << 24, 0) != 1 || control(d, 0, 9, conf, 0, 0) < 0) return 0;
-    say("stick not ready"); return ready(d) && find_log(d);
+    say("stick not ready"); if (!ready(d)) return 0;
+    logclus = 0; return find_log(d) || p2;
 }
 static int attach(u32 port, u32 route, u32 depth, u32 speed);
 static int hub(Dev *d) {
@@ -220,7 +222,7 @@ int usb_start(u64 base) {
     w32(op, r32(op) & ~1u); if (!UNTIL(r32(op + 4) & 1, 100)) return 0;
     w32(op, 2); wait_ms(2); if (!UNTIL(!(r32(op) & 2) && !(r32(op + 4) & 1 << 11), 1000)) return 0;
     u32 slots = h1 & 0xff, pads = (h2 >> 21 & 31) << 5 | h2 >> 27; if (slots > 32) slots = 32;
-    dcbaa = mem(8 * 256, 4096); buf = mem(0x10000, 0x10000); u64 *pad = mem(8 * (pads + 1), 4096); if (!dcbaa || !buf || !pad || pads > 64) return say("out of memory");
+    dcbaa = mem(8 * 256, 4096); buf = mem(0x10000, 0x10000); big = mem(0x10000, 0x10000); u64 *pad = mem(8 * (pads + 1), 4096); if (!dcbaa || !buf || !big || !pad || pads > 64) return say("out of memory");
     for (u32 i = 0; i < pads; i++) pad[i] = (u64)mem(4096, 4096);
     dcbaa[0] = pads ? (u64)pad : 0;
     u64 *erst = mem(16, 64); ev = mem(RING * 16, 4096); evi = 0; evc = 1; if (!ev || !ring_new(&cmd)) return say("out of memory");
@@ -290,8 +292,26 @@ static int bridge(void) {
     w32(PCIE + 0x8010, BUS); w32(PCIE + 0x8014, 0); w32(PCIE + 0x8004, 6); return 1;
 }
 int usb_save(const u8 *log, u32 len) {
-    if (disk) { if (usb_write(log, len)) return 1; LOG("[usb] reconnecting: "); LOG(step); logkv("event", lastcode); LOG("\n"); }
-    if (bridge() && usb_start(WINDOW) && usb_write(log, len)) return 1;
+    if (disk && logclus) { if (usb_write(log, len)) return 1; LOG("[usb] reconnecting: "); LOG(step); logkv("event", lastcode); LOG("\n"); }
+    if (bridge() && usb_start(WINDOW) && logclus && usb_write(log, len)) return 1;
     disk = 0; LOG("[usb] could not save the log: "); LOG(step); LOG("\n"); return 0;
 }
+/* The second partition, as macOS's disk. */
+static void copy64(u64 d, u64 s, u32 n) {                                    /* n: a multiple of 64 */
+    u64 a, b, c, e; for (; n; n -= 32) __asm__ volatile("ldp %2, %3, [%1], #16\nldp %4, %5, [%1], #16\nstp %2, %3, [%0], #16\nstp %4, %5, [%0], #16" : "+r"(d), "+r"(s), "=&r"(a), "=&r"(b), "=&r"(c), "=&r"(e)::"memory");
+}
+u64 usb_disk(void) { if (!disk && !(bridge() && usb_start(WINDOW))) { LOG("[usb] no disk: "); LOG(step); LOG("\n"); return 0; } return p2 ? p2n : 0; }
+int usb_rw(int write, u64 sector, u64 pa, u32 n) {
+    if (!p2 || sector + n > p2n) return 0;
+    while (n) {
+        u32 k = n < 128 ? n : 128; if (!disk) return 0;
+        if (write) copy64((u64)big, pa, k * 512);
+        int ok = rw(disk, write, p2 + sector, big, k);
+        if (!ok) { LOG("[usb] disk lost: "); LOG(step); logkv("event", lastcode); LOG(", reconnecting\n"); disk = 0; if (!bridge() || !usb_start(WINDOW) || !p2) return 0; if (write) copy64((u64)big, pa, k * 512); if (!rw(disk, write, p2 + sector, big, k)) return 0; }
+        if (!write) copy64(pa, (u64)big, k * 512);
+        n -= k; sector += k; pa += k * 512;
+    }
+    return 1;
+}
+int usb_flush(void) { static const u8 sync[10] = {0x35}; return disk && scsi(disk, sync, 10, 1, 0, 0) != -1; }
 #endif

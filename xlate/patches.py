@@ -8,6 +8,7 @@ PATCHES = [
     (0xFFFFFE000A1627D8, PACIBSP, ret(0), "corecrypto _fipspost_post_integrity -> 0"),
     # SECURITY: sealed-system root hash; the ramdisk and a trimmed system volume carry no valid seal.
     (0xFFFFFE000A04CFAC, PACIBSP, ret(0), "apfs _authenticate_root_hash -> 0"),
+    (0xFFFFFE000A04CDEC, PACIBSP, ret(0), "apfs _is_root_hash_authentication_required -> no"),
     # No Secure Enclave to supply the blob; without this the call waits forever.
     (0xFFFFFE0008AC27D0, PACIBSP, ret(2), "AppleImage4 __darwin_trap_ignition_get_blob -> ENOENT"),
     # AppleKeyStore: nothing below can be answered without a Secure Enclave, and each call would wait forever.

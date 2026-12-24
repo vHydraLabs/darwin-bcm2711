@@ -256,7 +256,7 @@ static void save(int final) {
 void board_tick(Frame *f) {
     u64 hz = RD(cntfrq_el0), idle = RD(cntpct_el0) - quiet_since; static u32 said;
     if (idle > 25 * hz && !quiet_said) {
-        if (said++ < 20) { LOG("\n[mon] quiet for 25 s"); logkv("pc", f->elr); logkv("lr", f->x[30]); logkv("spsr", f->spsr); logkv("sp", RD(sp_el1)); logkv("tpidr", RD(tpidr_el1)); LOG("\n"); }
+        if (said++ < 20) { LOG("\n[mon] quiet for 25 s"); logkv("pc", f->elr); logkv("lr", f->x[30]); logkv("spsr", f->spsr); logkv("sp", RD(sp_el1)); logkv("tpidr", RD(tpidr_el1)); vdisk_debug(); LOG("\n"); }
         quiet_said = 1; return;
     }
     /* macOS prints and never goes quiet, or it just did: keep the file on the stick current. */

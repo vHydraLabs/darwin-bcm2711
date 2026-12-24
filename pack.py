@@ -18,7 +18,7 @@ GUEST_PA = 0x40000000
 HVCTAB_PA, SHADOW_PA, SHADOW_SIZE = 0x400000, 0x10000000, 0x08000000
 BUNDLE_PA, BUNDLE_END, BUNDLE_MAGIC = 0x20000000, 0x3B000000, 0x34345049504D4C4D
 LOG_PA, SCRATCH_PA, USB_PA, CHUNK = 0x18000000, 0x18800000, 0x18A00000, 0x40000        # monitor memory between the shadow pool and the payload
-VGIC_PA, IO_BASE = 0xFC800000, 0xFC000000
+VGIC_PA, IO_BASE, ECAM_PA = 0xFC800000, 0xC0000000, 0xC0000000            # virtual PCIe: ECAM, then 256 MB of memory space
 ENTRY_VA = 0xFFFFFE0007D82488
 CONFIG = """# macOS 15.6.1 on a Raspberry Pi 4 (2 GB or more)
 arm_64bit=1
@@ -72,12 +72,15 @@ def device_tree(raw, a, mem_size, freq, rd, tc):
         p = f"/device-tree/cpus/cpu{i}"
         for k in ("timebase-frequency", "clock-frequency", "fixed-frequency"): dt.set(p, k, q(freq))
         dt.set(p, "state", b"waiting\0" if i else b"running\0")
+    if a.disk: dt.set_u32(C + "/asmb", "lp-sip1", 1)            # what "csrutil authenticated-root disable" sets on a Mac
     io = "/device-tree/arm-io"
     dt.set(io, "ranges", q(0, IO_BASE, 0x100000000 - IO_BASE))
     dt.set(io + "/uart0", "reg", q(0xFE201000 - IO_BASE, 0x1000))
-    dt.set(io + "/gic", "reg", q(VGIC_PA - IO_BASE, 0x10000, VGIC_PA + 0x100000 - IO_BASE, 0x80000))
+    dt.set(io + "/gic", "reg", q(VGIC_PA - IO_BASE, 0x10000, VGIC_PA + 0x100000 - IO_BASE, 0x80000, VGIC_PA + 0x1E0000 - IO_BASE, 0x10000))
+    dt.set(io + "/pcie", "reg", q(ECAM_PA - IO_BASE, 0x10000000))
+    dt.set(io + "/pcie", "ranges", struct.pack("<I", 0x02000000) + q(ECAM_PA + 0x10000000, ECAM_PA + 0x10000000 - IO_BASE, 0x10000000))
     dt.set(io + "/pl031-rtc", "reg", q(VGIC_PA + 0x1F0000 - IO_BASE, 0x1000))
-    for n in ("aes", "pcie", "gfx", "iosurface-mapper", "pl061-buttons", "pvpanic"): drop(f"{io}/{n}")
+    for n in ("aes", *(() if a.disk else ("pcie",)), "gfx", "iosurface-mapper", "pl061-buttons", "pvpanic"): drop(f"{io}/{n}")
     return dt.serialize()
 
 def write_bundle(files, out):
@@ -124,6 +127,7 @@ def write_sd(o, fw, img):
 def main():
     ap = argparse.ArgumentParser(); A = ap.add_argument
     A("--kc", type=Path, required=True); A("--dt", type=Path, required=True); A("--out", type=Path, default=HERE / "build")
+    A("--disk", action="store_true", help="boot from the second partition of the USB stick instead of the ramdisk")
     A("--ramdisk", type=Path); A("--trustcache", type=Path); A("--cpus", type=int, default=1)
     A("--ram-top", type=lambda s: int(s, 0), default=0x80000000); A("--freq", type=int, default=54000000)
     A("--cmdline", default="debug=0x14e serial=3 -v -noprogress keepsyms=1 rd=md0")
@@ -148,7 +152,7 @@ def main():
     struct.pack_into("<QI", ba, 0x60, VIRT_BASE + dt_pa - PHYS_BASE, len(dtb)); c = a.cmdline.encode(); ba[0x6C:0x6C + len(c)] = c
     struct.pack_into("<Q", ba, 0x478, mem); (o / "bootargs.bin").write_bytes(ba)
     d = dict(GUEST_PA=GUEST_PA, GUEST_SIZE=a.ram_top - GUEST_PA, HVCTAB_PA=HVCTAB_PA, SHADOW_PA=SHADOW_PA, SHADOW_SIZE=SHADOW_SIZE,
-             MON_END=SHADOW_PA + SHADOW_SIZE, STUB_PA=stub_pa, STUB_VA=LINK_VA + kc, STUB_SIZE=st, VGIC_PA=VGIC_PA,
+             MON_END=SHADOW_PA + SHADOW_SIZE, STUB_PA=stub_pa, STUB_VA=LINK_VA + kc, STUB_SIZE=st, VGIC_PA=VGIC_PA, ECAM_PA=ECAM_PA,
              BUNDLE_PA=BUNDLE_PA, BUNDLE_END=BUNDLE_END, LOG_PA=LOG_PA, SCRATCH_PA=SCRATCH_PA, USB_PA=USB_PA, BUNDLE_MAGIC=BUNDLE_MAGIC, KENTRY_PA=KC_PA + ENTRY_VA - LINK_VA, BOOTARGS_PA=ba_pa)
     (o / "layout.h").write_text("".join(f"#define {k} {v:#x}ULL\n" for k, v in d.items()))
     X = "aarch64-linux-gnu-"; pre = HERE / "prebuilt"
@@ -161,6 +165,8 @@ def main():
     if shutil.which(X + "gcc"): subprocess.run([X + "objcopy", "-O", "binary", o / "monitor.elf", o / "monitor.img"], check=True)
     if os.environ.get("SAVE_PREBUILT"):
         for n in ("monitor.img", "layout.h"): shutil.copyfile(o / n, pre / n)
+    table = (o / "hvctab.bin").read_bytes()[:4092]
+    (o / "hvctab.bin").write_bytes(table.ljust(4092, b"\0") + struct.pack("<I", a.disk))     # the last word turns the virtual disk on
     files += [(o / "kernel.img", KC_PA), (o / "stubs.bin", stub_pa), (o / "dt.bin", dt_pa), (o / "bootargs.bin", ba_pa), (o / "hvctab.bin", HVCTAB_PA)]
     if a.sd or a.bundle: write_bundle(files, o / "macos15.bin")
     if a.sd: write_sd(o, a.firmware, a.sd)

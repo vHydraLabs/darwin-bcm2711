@@ -9,12 +9,17 @@
 #define QLEN 256
 static struct { u16 q[QLEN]; u32 head, tail, active, fiq, fiq_active, pmr, grp0, grp1, ctlr; } vc[4];
 
+static u32 v_on, v_pend, v_act;                                             /* interrupts 256..287: only for our own devices */
+static u32 kept;
+#define VIRT 256u
 static void update(u32 c) {
+    if (c == 0) for (u32 r = v_pend & v_on & ~v_act; r; r &= r - 1) { u32 b = __builtin_ctz(r); v_pend &= ~(1u << b); v_act |= 1u << b; vc[0].q[vc[0].tail++ % QLEN] = VIRT + b; }
     u64 h = RD(hcr_el2) & ~(3ULL << 6);
     if (vc[c].head != vc[c].tail && !vc[c].active && vc[c].grp1 && vc[c].pmr) h |= 1 << 7;
     if (vc[c].fiq && !vc[c].fiq_active && vc[c].grp0 && vc[c].pmr) h |= 1 << 6;
     WR(hcr_el2, h); ISB();
 }
+void gic_msi(u32 id) { if (id - VIRT < 32) { v_pend |= 1u << (id - VIRT); update(cpuid()); } }
 void gic_init_cpu(u32 c) {
     if (c == 0) {
         MMIO(GICD) = 0;
@@ -54,7 +59,7 @@ int gic_sysreg(u32 k, int read, u64 *v) {
         *v = 1023;
         if (vc[c].head != vc[c].tail && !vc[c].active) { vc[c].active = vc[c].q[vc[c].head++ % QLEN] | 1u << 31; *v = vc[c].active & 0x3ff; }
         break;
-    case SR(3, 0, 12, 12, 1): if (vc[c].active) { MMIO(GICC + 0x1000) = vc[c].active & 0x1fff; vc[c].active = 0; } break;
+    case SR(3, 0, 12, 12, 1): if (vc[c].active) { u32 id = vc[c].active & 0x3ff; if (id - VIRT < 32) v_act &= ~(1u << (id - VIRT)); else MMIO(GICC + 0x1000) = vc[c].active & 0x1fff; vc[c].active = 0; } break;
     case SR(3, 0, 12, 11, 5): {
         u32 id = *v >> 24 & 15, targets = *v >> 40 & 1 ? 1 << 24 : (u32)(*v & 15) << 16;
         __asm__ volatile("dsb sy"); MMIO(GICD + 0xf00) = targets | 1 << 15 | id; break;
@@ -74,15 +79,26 @@ int gic_mmio(u64 ipa, int write, u64 *v) {
     u64 o = ipa - VGIC_PA; u32 val = *v;
     if (o < 0x10000) {
         if (o == 0) { if (!write) *v = 0x37; return 1; }                               /* ARE, all groups on */
-        if (o == 4) { *v = (MMIO(GICD + 4) & 0x1f) | 9 << 19; return 1; }
+        if (o == 4) { *v = VIRT / 32 | 9 << 19; return 1; }
         if (o == 0xffe8) { *v = 0x3b; return 1; }
         if (o >= 0x6000 && o < 0x8000) {
             u32 id = (o - 0x6000) / 8;
-            if (o & 4 || id < 32) { if (!write) *v = 0; return 1; }
+            if (o & 4 || id < 32 || id >= VIRT) { if (!write) *v = 0; return 1; }
             u64 a = GICD + 0x800 + (id & ~3u); u32 s = (id & 3) * 8, t = MMIO(a);
             if (write) MMIO(a) = (t & ~(0xffu << s)) | (1u << (val & 3)) << s;
             else { t = t >> s & 0xff; *v = t ? __builtin_ctz(t) : 0; }
             return 1;
+        }
+        if (o >= 0x80 && o < 0xd00) {                                                  /* registers of the numbers above */
+            u32 base = o >= 0xc00 ? 0xc00 : o >= 0x400 ? 0x400 : o & ~0x7fu, id = (o - base) * (o >= 0xc00 ? 4 : 1);
+            if (o >= 0x400 ? id >= VIRT : o - base >= VIRT / 8) {
+                if (!write) *v = base == 0x100 || base == 0x180 ? v_on : base == 0x200 || base == 0x280 ? v_pend : base == 0x300 || base == 0x380 ? v_act : 0;
+                else if (o - base == VIRT / 8) { if (base == 0x100) v_on |= val; else if (base == 0x180) {
+                    /* Switched off while being served: macOS had it paused and drops this one. A message is not repeated by itself, so keep it for when it is on again. */
+                    v_on &= ~val; if (v_act & val) { v_pend |= v_act & val; if (!kept++) LOG("[mon] interrupt kept\n"); }
+                } else if (base == 0x200) v_pend |= val; else if (base == 0x280) v_pend &= ~val; update(cpuid()); }
+                return 1;
+            }
         }
         if (o >= 0x80 && o < 0xd00 && !(o >= 0x800 && o < 0xc00)) { if (write) MMIO(GICD + o) = val; else *v = MMIO(GICD + o); return 1; }
         if (!write) *v = 0;
@@ -103,6 +119,7 @@ int gic_mmio(u64 ipa, int write, u64 *v) {
         if (!write) *v = 0;
         return 1;
     }
+    if (o >= 0x1e0000 && o < 0x1e1000) { if (!write) *v = (o & 0xfff) == 8 ? 1u << 31 | VIRT << 16 | 32 : 0; else if ((o & 0xfff) == 0x40) gic_msi(val); return 1; }   /* GICv2m MSI frame */
     if (o >= 0x1f0000 && o < 0x1f1000) {                       /* PL031 clock: the Pi has none; seconds since the build */
         u32 r = o & 0xfff; static const u8 id[8] = {0x31, 0x10, 0x04, 0, 0x0d, 0xf0, 0x05, 0xb1};
         if (!write) *v = r == 0 ? build_epoch + RD(cntpct_el0) / RD(cntfrq_el0) : r == 0xc ? 1 : r >= 0xfe0 ? id[(r - 0xfe0) / 4] : 0;
@@ -110,3 +127,4 @@ int gic_mmio(u64 ipa, int write, u64 *v) {
     }
     return 0;
 }
+void gic_debug(void) { logkv("kept", kept); logkv("v_on", v_on); logkv("v_pend", v_pend); logkv("v_act", v_act); logkv("active", vc[0].active); logkv("queued", vc[0].tail - vc[0].head); logkv("pmr", vc[0].pmr); logkv("grp1", vc[0].grp1); logkv("fiq", vc[0].fiq | vc[0].fiq_active << 1); }

@@ -68,6 +68,7 @@ static u64 mmio(Frame *f, u64 ipa, int wr, u32 bytes, u64 v) {
         MMIO(ipa & ~3ULL) = v; if (ipa == UART) { con_putc(v); board_watch(v); }
         return v;
     }
+    if (ipa >= ECAM_PA && ipa < ECAM_PA + 0x20000000 && vdisk_mmio(ipa, wr, bytes, &v)) return v;
     if (!gic_mmio(ipa, wr, &v)) { v = 0; if (warned++ < 40) { LOG("[mon] unmapped"); logkv(wr ? "write" : "read", ipa); logkv("pc", f->elr); LOG("\n"); } }
     return v;
 }
@@ -148,7 +149,7 @@ void el2_main(u64 c) {
     if (c == 0) board_early();
     /* XNU's reset code runs with its MMU off; HCR_EL2.DC keeps those accesses cacheable and coherent. */
     mmu_init_cpu(c);
-    if (c == 0) { con_start(); LOG("\n[mon] malum-pi4 v5 monitor, EL2"); logkv("midr", RD(midr_el1)); logkv("mmfr0", RD(id_aa64mmfr0_el1)); logkv("cntfrq", RD(cntfrq_el0)); logkv("fb", fb_base); logkv("w", fb_w); logkv("h", fb_h); board_status(); if (!board_unpack()) { LOG("[mon] macos15.bin is missing, damaged, or from another version: copy both files again\n"); board_halt(); } }
+    if (c == 0) { con_start(); LOG("\n[mon] malum-pi4 v5 monitor, EL2"); logkv("midr", RD(midr_el1)); logkv("mmfr0", RD(id_aa64mmfr0_el1)); logkv("cntfrq", RD(cntfrq_el0)); logkv("fb", fb_base); logkv("w", fb_w); logkv("h", fb_h); board_status(); if (!board_unpack()) { LOG("[mon] macos15.bin is missing, damaged, or from another version: copy both files again\n"); board_halt(); } if (*(u32 *)(HVCTAB_PA + 0xffc)) vdisk_init(); }
     WR(cptr_el2, 0x33ff); WR(hstr_el2, 0); WR(mdcr_el2, 0); WR(cpacr_el1, 3 << 20); WR(vpidr_el2, RD(midr_el1)); WR(vmpidr_el2, 0x80000000 | c);
     gic_init_cpu(c); ISB();
     enter_guest(c ? cpu_entry[c] : KENTRY_PA, c ? cpu_ctx[c] : BOOTARGS_PA);
