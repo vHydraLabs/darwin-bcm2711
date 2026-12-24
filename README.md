@@ -12,13 +12,19 @@ Experimental port of Apple's XNU kernel (**Darwin 24.6.0 / macOS 15.6.1**) runni
 
 | Subsystem | QEMU (`raspi4b`) | Hardware (Pi 4B 4GB) | Details |
 | :--- | :---: | :---: | :--- |
-| **EL2 Stub / Bootloader** | `WORKING` | `TESTING` | Routes GIC-400 interrupts, ARM generic timers, and PL011 UART |
-| **XNU Kernel (`24.6.0`)** | `WORKING` | `TESTING` | Static binary translation of `arm64e` PAC instructions to `arm64` |
-| **Root Ramdisk Mount** | `WORKING` | `PENDING` | VFS mounts Apple base ramdisk in memory |
-| **`launchd` (PID 1)** | `IN PROGRESS` | `PENDING` | Secure Enclave timeouts bypassed; debugging userland page unmapping |
-| **Serial Console (`sh`)** | `PENDING` | `PENDING` | PL011 UART output on GPIO 14/15 (115200 8N1) |
-| **Storage (eMMC2 / VL805)** | `NOT STARTED` | `NOT STARTED` | Requires custom IOKit driver for SDHCI or PCIe XHCI |
-| **Graphics (VideoCore VI)** | `NOT STARTED` | `NOT STARTED` | Requires framebuffer / Metal-to-V3D translation layer |
+| **EL2 monitor / loader** | `WORKING` | `WORKING` | Shadow page tables (16 KB to 4 KB), GICv3 on GIC-400, timers, emulation of missing instructions |
+| **XNU kernel (`24.6.0`)** | `WORKING` | `WORKING` | Static binary translation of `arm64e` PAC, LSE and crypto instructions |
+| **Root ramdisk mount** | `WORKING` | `WORKING` | Apple's restore ramdisk (APFS) in memory |
+| **`launchd` (PID 1)** | `WORKING` | `WORKING` | Starts Apple's ramdisk programs; `restored_external` runs until it waits for USB |
+| **HDMI text console** | `WORKING` | `WORKING` | The v5 logo, 1080p mode and smaller text are only tested in QEMU |
+| **Boot log on the USB stick** | `WORKING` | `UNTESTED` | The monitor's own PCIe / xHCI / FAT32 driver writes `LOG.TXT`; QEMU uses a simplified PCIe bridge |
+| **Interactive shell** | `NOT STARTED` | `NOT STARTED` | |
+| **Disk for the full system** | `IN PROGRESS` | `NOT STARTED` | The macOS 15.6.1 system image downloads and decrypts (`tools/system.py`); it does not boot yet |
+| **USB keyboard and mouse in macOS** | `NOT STARTED` | `NOT STARTED` | |
+| **More than one CPU core** | `UNTESTED` | `UNTESTED` | Boots with one |
+| **Graphics (VideoCore VI)** | `NOT STARTED` | `NOT STARTED` | There is no Metal driver for this GPU; the desktop depends on it |
+
+"Hardware" is one Pi 4B 4 GB, revision 1.5, booted from a USB stick with v4 on 2026-12-24.
 
 ---
 
@@ -49,7 +55,14 @@ Connect your USB-to-TTL adapter to your Mac and open a serial session at `115200
 screen /dev/tty.usbserial-* 115200
 ```
 
-*(Build scripts and SD/USB image generation instructions will be documented here once userland `launchd` execution is stabilized.)*
+Build the image on a Mac (or Linux with Python 3.9+, `curl` and `liblzfse1`). It downloads about 180 MB from Apple and Raspberry Pi:
+
+```bash
+bash build.sh
+```
+
+Then write `build/malum-pi4-sd.img` to a USB stick or SD card with Raspberry Pi Imager ("Use custom"). **This erases the drive.**
+Do not share the image: it contains Apple's files. The detailed guide, in Spanish, is [docs/GUIA.md](docs/GUIA.md).
 
 ---
 
@@ -57,10 +70,14 @@ screen /dev/tty.usbserial-* 115200
 
 - [x] Boot Darwin 24.6.0 kernel to VFS ramdisk mount under QEMU `raspi4b`
 - [x] Bypass Secure Enclave timeouts and optimize early boot timing
-- [ ] Resolve userland page unmapping fault in `launchd` and spawn an interactive shell
-- [ ] Flash bootable USB image and verify UART boot logs on physical Pi 4B hardware
-- [ ] Implement basic storage IOKit kext (eMMC2 SDHCI or PCIe VIA VL805 XHCI)
-- [ ] Expose simple framebuffer console on VideoCore VI
+- [x] Run `launchd` and Apple's ramdisk programs
+- [x] Boot from a USB stick on a physical Pi 4B
+- [x] Show the boot text over HDMI
+- [ ] Save the boot log to the USB stick on the physical board (works in QEMU)
+- [ ] Give macOS a disk, backed by the USB stick
+- [ ] Boot the full macOS 15.6.1 system
+- [ ] USB keyboard and mouse
+- [ ] Graphics and desktop
 
 ---
 
@@ -68,7 +85,7 @@ screen /dev/tty.usbserial-* 115200
 
 **This repository does not contain or distribute any copyrighted binaries, kernelcaches, firmware, or proprietary assets belonging to Apple Inc.**
 
-All source code and tooling in this repository are original works created for interoperability research and educational purposes. You must supply your own legitimately obtained macOS installation files from genuine Apple hardware.
+Except for the parts listed under Credits, the source code and tooling in this repository are original works created for interoperability research and educational purposes. You must supply your own legitimately obtained macOS installation files from genuine Apple hardware.
 
 macOS, XNU, and Darwin are trademarks of Apple Inc. Raspberry Pi is a trademark of Raspberry Pi Ltd.
 
@@ -77,3 +94,9 @@ macOS, XNU, and Darwin are trademarks of Apple Inc. Raspberry Pi is a trademark 
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
+
+### Credits
+
+- [ProjectMalum](https://github.com/Cam396/ProjectMalum) (Cam396, MIT, [LICENSE.malum](LICENSE.malum)): `xlate/appledt.py`, `xlate/nvram.py`, `xlate/fat32.py` and many of the ideas.
+- font8x8 by Daniel Hepper (public domain): `el2/font.h`.
+- Simple Icons (CC0): the outline in `tools/logo.py`.
