@@ -231,7 +231,7 @@ def main():
     hook = [0xA9BF07E0, 0xD5385200, 0xD35AFC00, 0xB5000060, 0xA8C107E0, hvc(HVC_UNDEF), 0xA8C107E0]
     hook.append(branch(at + 4 * len(hook), target)); stubs += struct.pack(f"<{len(hook)}I", *hook)
     struct.pack_into("<I", kc, so, branch(slot, at))
-    code, entry = build_el1(a.outdir); stubs += bytes(-len(stubs) % 64); lib = stub_va + len(stubs); stubs += code
+    code, entry = build_el1(a.outdir); stubs += bytes(-len(stubs) % 4096); lib = stub_va + len(stubs); stubs += code
     for fn, to, what in REPLACE:
         struct.pack_into("<I", kc, fn - KC_VA, branch(fn, lib + entry[to] if isinstance(to, str) else to))
     (a.outdir / "kernel.img").write_bytes(kc); (a.outdir / "stubs.bin").write_bytes(stubs)

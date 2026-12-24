@@ -82,7 +82,7 @@ def device_tree(raw, a, mem_size, freq, rd, tc):
     dt.set(io + "/pcie", "reg", q(ECAM_PA - IO_BASE, 0x10000000))
     dt.set(io + "/pcie", "ranges", struct.pack("<I", 0x02000000) + q(ECAM_PA + 0x10000000, ECAM_PA + 0x10000000 - IO_BASE, 0x10000000))
     dt.set(io + "/pl031-rtc", "reg", q(VGIC_PA + 0x1F0000 - IO_BASE, 0x1000))
-    for n in ("aes", *(() if a.disk else ("pcie",)), "gfx", "iosurface-mapper", "pl061-buttons", "pvpanic"): drop(f"{io}/{n}")
+    for n in ("aes", *(() if a.disk else ("pcie",)), "iosurface-mapper", "pl061-buttons", "pvpanic"): drop(f"{io}/{n}")
     return dt.serialize()
 
 def write_bundle(files, out):
