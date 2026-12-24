@@ -55,4 +55,5 @@ def main():
             (o / out).write_bytes(d)
     for n in ("start4.elf", "fixup4.dat", "bcm2711-rpi-4-b.dtb", "LICENCE.broadcom"):
         if not (o / n).exists(): subprocess.run(["curl", "-fsSL", "--retry", "5", "-o", o / n, FW + n], check=True)
-main()
+
+if __name__ == "__main__": main()
