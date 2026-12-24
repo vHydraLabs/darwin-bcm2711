@@ -19,6 +19,7 @@ enum { R_SCTLR, R_TTBR0, R_TTBR1, R_TCR };
 int mmu_abort(Frame *f, u64 esr, u64 va); void mmu_tlbi(u32 op1, u32 crm, u32 op2, u64 arg);
 /* guest VA -> PA with the rights of `el0`; returns 0 and a DFSC in *fsc on failure */
 u64 guest_va(u64 va, int write, int el0, u32 *fsc); u64 mmu_at(u64 va, u32 op2);
+void mmu_forget(u64 va);
 void inject_abort(Frame *f, u32 ec_low, u32 iss, u64 far, u64 pc, u64 spsr);
 /* gic.c */
 void gic_init_cpu(u32 cpu); void gic_irq(void); int gic_sysreg(u32 key, int read, u64 *v); int gic_mmio(u64 ipa, int write, u64 *v);

@@ -85,6 +85,15 @@ static int mmio_decode(Frame *f, u64 ipa) {
     } else return 0;
     f->x[rn] += wb; f->elr += 4; return 1;
 }
+static void user_stack(u64 fp, u64 pc) {
+    u32 fsc;
+    for (int i = 0; i < 12 && fp; i++) {
+        u64 pa = guest_va(fp, 0, 0, &fsc); if (!pa) break;
+        LOG("  user bt"); logkv("fp", fp); logkv("lr", ((u64 *)pa)[1]); LOG("\n"); fp = ((u64 *)pa)[0];
+    }
+    for (int i = -8; i < 8; i++) { u64 pa = guest_va(pc + 4 * i, 0, 0, &fsc); if (pa) logkv("w", *(u32 *)pa); }
+    LOG("\n");
+}
 static void stage2_abort(Frame *f, u64 esr) {
     u64 far = RD(far_el2), ipa = (RD(hpfar_el2) >> 4 << 12) | (far & 0xfff);
     if (ipa >= 0x800000000ULL) { mmu_abort(f, esr, far); return; }
@@ -107,10 +116,12 @@ void handle_sync(Frame *f) {
         else if (imm == 0x800) {                                 /* undefined instruction at EL0 */
             u64 pc = RD(elr_el1), spsr = RD(spsr_el1); u32 fsc = 0; u64 pa = guest_va(pc, 0, 0, &fsc);
             u32 w = pa ? *(volatile u32 *)pa : 0; u64 back = f->elr, bs = f->spsr;
-            int r = pa ? emulate(f, w, 1, pc, spsr) : 0;
+            /* XNU may already have retired this page and left the TLB entry for later: run it again so that it faults. */
+            if (!pa) mmu_forget(pc);
+            int r = pa ? emulate(f, w, 1, pc, spsr) : 1;
             if (r == 1) { f->elr = RD(elr_el1); f->spsr = RD(spsr_el1); }
             else if (!r) {                                       /* not ours: let XNU deliver SIGILL */
-                static int n; if (n++ < 60) { LOG("[mon] EL0 undefined"); logkv("insn", w); logkv("pc", pc); LOG("\n"); }
+                static int n; if (n++ < 60) { LOG("[mon] EL0 undefined"); logkv("insn", w); logkv("pc", pc); logkv("pa", pa); logkv("ttbr0", mmu_sysreg_read(R_TTBR0)); LOG("\n"); if (n < 4) { dump(f, "user registers"); user_stack(f->x[29], pc); } }
                 f->elr = back + 4; f->spsr = bs;
             }
         } else if (imm >= 0x1000 && imm - 0x1000 < *(u32 *)HVCTAB_PA) {

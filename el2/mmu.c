@@ -264,6 +264,8 @@ void mmu_tlbi(u32 op1, u32 crm, u32 op2, u64 a) {
     tlbi_dirty(); unlock();
 }
 
+void mmu_forget(u64 va) { lock(); clear_spaces(va & ~0x3fffULL, 0x4000, 1, 0); tlbi_dirty(); unlock(); }
+
 /* ---- translation control registers ---- */
 #define SCTLR_RES1 0x30d00800ULL
 #define SCTLR_OK (0x1005ULL | 1 << 1 | 3 << 3 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 18 | 1 << 26 | 1 << 9 | 1 << 19)
