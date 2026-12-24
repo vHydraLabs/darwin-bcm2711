@@ -57,7 +57,9 @@ Si se para antes, las últimas líneas (una foto vale) dicen dónde. Las que emp
   cada instrucción que falta se cambia por otra, por un bucle LL/SC o por una llamada al monitor.
 - `el2/`: el monitor, en EL2. Copia las tablas de páginas de 16 KB de macOS a otras de 4 KB, que son las que admite
   este chip, y emula el GICv3, el reloj y las instrucciones restantes.
-- `el1/`: SHA-1 y AES por software que sustituyen a los del kernel.
+- `el1/`: código añadido al kernel. SHA-1 y AES por software, y `display.c`, la pantalla: crea el monitor que el kernel ya trae
+  para máquinas virtuales (`AppleParavirtDisplay`) sin su GPU y copia con la CPU cada fotograma, y el cursor, a la salida HDMI.
+  Con el argumento de arranque `dsptest=1` muestra 90 fotogramas de prueba. El texto del monitor vuelve si macOS falla.
 - `pack.py`: monta todo. `--run 60 --bundle` lo arranca en QEMU 10.1 en vez de crear la SD.
 - `tools/`, `tests/`: depuración y pruebas. QEMU no simula cachés: `tools/icache_check.c` es un complemento suyo que avisa
   si se ejecuta código que un Cortex-A72 real podría no ver.

@@ -142,7 +142,8 @@ u64 dsp_swap(void *d, void *surf) {
             } else for (u32 i = 0; i < n; i++) { u32 v = ((const u32 *)p)[i]; ((u32 *)q)[i] = v; if (t) ((volatile u32 *)t)[i] = v; }
         }
     }
-    compose_cursor(s); __asm__ volatile("dsb st");
+    if (s->cur_on) compose(s, cx0, cy0, (cx1 + 15) & ~15, cy1);
+    __asm__ volatile("dsb st");
     return s->busy = 1;
 }
 
@@ -197,6 +198,63 @@ void dsp_online(void *d) {
     say("dsp: display online, %ux%u\n", state(d)->w, state(d)->h, 0, 0, 0);
 }
 
+/* ---- self-test: boot argument dsptest=1 ----
+ * Does from a kernel thread what WindowServer does: finds the display by its class, opens it, and shows 90 frames of two
+ * alternating IOSurfaces with a moving box and a cursor, through Apple's swap queue. */
+#define IOSleep CALL(void, 0xfffffe00084e8e98, u32)
+#define number(v) CALL(void *, 0xfffffe00084af4e8, u64, u32)(v, 32)
+#define setObject CALL(int, 0xfffffe000847be54, void *, const char *, void *)
+static void *new_surface(void *root, void *task, u32 w, u32 h) {
+    void *dict = CALL(void *, 0xfffffe000847e358, u32)(4);
+    setObject(dict, "IOSurfaceWidth", number(w)); setObject(dict, "IOSurfaceHeight", number(h));
+    setObject(dict, "IOSurfaceBytesPerElement", number(4)); setObject(dict, "IOSurfacePixelFormat", number('BGRA'));
+    return CALL(void *, 0xfffffe0009abab98, void *, void *, void *)(root, task, dict);
+}
+static u8 *writable(void *surf) { void *m = SURFACE_MD(surf) ? mapMemory(SURFACE_MD(surf), 0) : 0; return m ? mapAddress(m) + SURFACE_OFFSET(surf) : 0; }
+static void scene(u32 *p, u32 row, u32 w, u32 h, u32 n) {
+    static const u32 bars[] = {0xffffff, 0xffff00, 0x00ffff, 0x00ff00, 0xff00ff, 0xff0000, 0x0000ff, 0x202020};
+    u32 bx = (w - w / 4) * n / 90, by = h / 3, bw = w / 4, bh = h / 3;
+    for (u32 y = 0; y < h; y++) for (u32 x = 0; x < w; x++) {
+        u32 v = (x * 90 / w + 20) << 16 | (y * 80 / h + 30) << 8 | (200 - y * 90 / h);
+        if (y < h / 8) v = bars[x * 8 / w];
+        if (x >= bx && x < bx + bw && y >= by && y < by + bh) v = y < by + 24 ? 0xd0d0d0 : 0xf6f6f6;
+        p[y * (row / 4) + x] = v | 0xff000000;
+    }
+}
+static void self_test(void *arg, int wait) {
+    void *mine = arg, *uc = 0, *surf[2], *cur; u8 *px[2]; (void)wait;
+    IOSleep(3000);
+    void *match = CALL(void *, 0xfffffe000852053c, const char *, void *)("IOMobileFramebuffer", 0);
+    void *d = CALL(void *, 0xfffffe000852021c, void *, u64)(match, 10000000000UL);
+    void *task = CALL(void *, 0xfffffe0007e1b44c, void)();
+    u32 rc = d ? CALL(u32, VT(d, 245), void *, void *, void *, u32, void **)(d, task, task, 0, &uc) : ~0u;
+    say("dsp: test: matching found %lx (ours %lx), open %x\n", (u64)d, (u64)mine, rc, 0, 0);
+    u32 *rec = IOMallocZeroData(0x1000); if (!d || !rec) return;
+    u32 w = FLD(d, 6088, u32), h = FLD(d, 6092, u32); void *root = PTR(d, 5912);
+    for (int i = 0; i < 2; i++) { surf[i] = new_surface(root, task, w, h); px[i] = surf[i] ? writable(surf[i]) : 0; if (!px[i]) { say("dsp: test: no surface\n", 0, 0, 0, 0, 0); return; } }
+    cur = new_surface(root, task, 32, 32); u32 *c = cur ? (u32 *)writable(cur) : 0; if (!c) return;
+    for (u32 y = 0; y < 24; y++) for (u32 x = 0; x <= y && x < 16; x++) c[y * (SURFACE_ROW(cur) / 4) + x] = x == 0 || x == y || y == 23 || x == 15 ? 0xffffffff : 0xff000000;
+    u64 t0 = 0, t1, hz; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    for (u32 n = 0; n < 90; n++) {
+        u32 id = 0, a, b;
+        scene((u32 *)px[n & 1], SURFACE_ROW(surf[n & 1]), w, h, n);
+        if (!n) __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(t0));
+        a = CALL(u32, VT(d, 281), void *, u32 *, void *)(d, &id, uc);
+        for (u32 i = 0; i < 0x400; i++) rec[i] = 0;
+        rec[152 / 4] = id; rec[332 / 4] = rec[336 / 4] = 3;                                        /* both layers */
+        rec[0x9c / 4] = CALL(u32, 0xfffffe0009aaa964, void *)(surf[n & 1]); rec[0xa0 / 4] = CALL(u32, 0xfffffe0009aaa964, void *)(cur);
+        rec[0xac / 4 + 2] = rec[0x10c / 4 + 2] = w; rec[0xac / 4 + 3] = rec[0x10c / 4 + 3] = h;      /* source and destination: x, y, w, h */
+        rec[0xbc / 4 + 2] = rec[0x11c / 4 + 2] = 32; rec[0xbc / 4 + 3] = rec[0x11c / 4 + 3] = 32;
+        rec[0x11c / 4] = w / 4 + n * w / 200; rec[0x11c / 4 + 1] = h / 4 + n * h / 200;
+        b = CALL(u32, VT(d, 282), void *, void *, void *, u32 *)(d, rec, uc, 0);
+        if (n < 3 || a || b) say("dsp: test: frame %u, start %x, submit %x, swap %u\n", n, a, b, id, 0);
+        if (a || b) break;
+    }
+    __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(t1));
+    IOSleep(200); say("dsp: test: done, %u frames shown in %u ms\n", state(d)->frames, (t1 - t0) * 1000 / hz, 0, 0, 0);
+    for (;;) IOSleep(1000000);
+}
+
 /* Replaces AppleParavirtGPU::start(). The GPU object only carries the fields the display reads; without a registered GPU,
  * Metal finds no device and WindowServer composes in software. */
 u64 dsp_gpu_start(void *gpu, void *provider) {
@@ -217,5 +275,7 @@ u64 dsp_gpu_start(void *gpu, void *provider) {
     if (!(CALL(u32, VT(d, 212), void *, void *)(d, gpu) & 1)) { say("dsp: attach failed\n", 0, 0, 0, 0, 0); return 0; }
     if (!(CALL(u32, VT(d, 190), void *, void *)(d, provider) & 1)) { say("dsp: start failed\n", 0, 0, 0, 0, 0); CALL(void, VT(d, 213), void *, void *)(d, gpu); return 0; }
     say("dsp: display started\n", 0, 0, 0, 0, 0);
+    u32 test = 0; void *thread;
+    if (CALL(int, 0xfffffe000861e2b8, const char *, void *, int)("dsptest", &test, 4) && test) CALL(int, 0xfffffe0007e30b20, void *, void *, void **)(self_test, d, &thread);
     return 1;
 }
