@@ -23,7 +23,7 @@ static void dump(Frame *f, const char *why) {
     puts_("\n");
 }
 volatile u32 probing;                                            /* 1: skip a faulting access in EL2, 2: it faulted */
-void handle_fatal(Frame *f) { if (probing) { probing = 2; f->elr += 4; return; } dump(f, "fault in EL2"); for (;;) __asm__ volatile("wfe"); }
+void handle_fatal(Frame *f) { if (probing) { probing = 2; f->elr += 4; return; } dump(f, "fault in EL2"); board_halt(); }
 void handle_serror(Frame *f) { dump(f, "SError"); }
 void handle_irq(Frame *f) { gic_irq(f); }
 
@@ -108,7 +108,7 @@ static void stage2_abort(Frame *f, u64 esr) {
         f->elr += 4; return;
     }
     if (esr >> 26 == 0x24 && mmio_decode(f, ipa)) return;
-    static int n; dump(f, "stage-2 abort without syndrome"); if (n++ > 4) for (;;) __asm__ volatile("wfe");
+    static int n; dump(f, "stage-2 abort without syndrome"); if (n++ > 4) board_halt();
     inject_abort(f, esr >> 26 & ~1ull, 0x10, far, f->elr, f->spsr);
 }
 
@@ -134,13 +134,13 @@ void handle_sync(Frame *f) {
         } else if (imm >= 0x1000 && imm - 0x1000 < *(u32 *)HVCTAB_PA) {
             u64 pc = f->elr - 4; u32 w = ((u32 *)HVCTAB_PA)[1 + imm - 0x1000];
             int r = emulate(f, w, 0, pc, f->spsr);
-            if (!r) { dump(f, "kernel instruction not emulated"); hex(w); LOG("\n"); for (;;) __asm__ volatile("wfe"); }
-        } else { dump(f, "bad HVC"); for (;;) __asm__ volatile("wfe"); }
+            if (!r) { dump(f, "kernel instruction not emulated"); hex(w); LOG("\n"); board_halt(); }
+        } else { dump(f, "bad HVC"); board_halt(); }
         break;
     case 0x17: hypercall(f); f->elr += 4; break;
     case 0x18: trapped_sysreg(f, esr); break;
     case 0x20: case 0x24: stage2_abort(f, esr); break;
-    default: dump(f, "unexpected exception"); for (;;) __asm__ volatile("wfe");
+    default: dump(f, "unexpected exception"); board_halt();
     }
 }
 
@@ -148,7 +148,7 @@ void el2_main(u64 c) {
     if (c == 0) board_early();
     /* XNU's reset code runs with its MMU off; HCR_EL2.DC keeps those accesses cacheable and coherent. */
     mmu_init_cpu(c);
-    if (c == 0) { con_start(); LOG("\n[mon] malum-pi4 v4 monitor, EL2"); logkv("midr", RD(midr_el1)); logkv("mmfr0", RD(id_aa64mmfr0_el1)); logkv("cntfrq", RD(cntfrq_el0)); logkv("fb", fb_base); logkv("w", fb_w); logkv("h", fb_h); board_status(); if (!board_unpack()) { LOG("[mon] macos15.bin is missing, damaged, or from another version: copy both files again\n"); board_halt(); } }
+    if (c == 0) { con_start(); LOG("\n[mon] malum-pi4 v5 monitor, EL2"); logkv("midr", RD(midr_el1)); logkv("mmfr0", RD(id_aa64mmfr0_el1)); logkv("cntfrq", RD(cntfrq_el0)); logkv("fb", fb_base); logkv("w", fb_w); logkv("h", fb_h); board_status(); if (!board_unpack()) { LOG("[mon] macos15.bin is missing, damaged, or from another version: copy both files again\n"); board_halt(); } }
     WR(cptr_el2, 0x33ff); WR(hstr_el2, 0); WR(mdcr_el2, 0); WR(cpacr_el1, 3 << 20); WR(vpidr_el2, RD(midr_el1)); WR(vmpidr_el2, 0x80000000 | c);
     gic_init_cpu(c); ISB();
     enter_guest(c ? cpu_entry[c] : KENTRY_PA, c ? cpu_ctx[c] : BOOTARGS_PA);

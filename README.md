@@ -5,19 +5,18 @@ Adaptación a la Raspberry Pi 4 (BCM2711, Cortex-A72) de la idea de
 
 ## Estado
 
-**Todavía no hay escritorio.** En una Raspberry Pi 4 física, la primera versión arrancó el kernel y llegó a `launchd`, donde
-falló por la caché de instrucciones. La v2 lo corrige, pero en la
-placa se paró antes, por un dato dañado en memoria. La v3 encontró en la placa 8 bloques de 4 KB de `macos15.bin` que no
-llegaron intactos a la memoria; la causa aún no está confirmada. La v4 lleva los datos dos veces y usa los bloques buenos
-de cada copia, enseña con qué se dañaron los malos y muestra todo el registro por páginas. Solo se ha probado en QEMU.
+**Todavía no hay escritorio.** Desde la v4, una Raspberry Pi 4 física (4 GB, revisión 1.5) arranca el kernel de macOS 15.6.1,
+`launchd` y los programas del ramdisk de Apple, y llega hasta `enabling USB`, el mismo punto que en QEMU. La v5 añade el
+logo, texto más pequeño y el registro guardado en el pendrive; de momento, eso solo se ha probado en QEMU.
 
 | Parte | Estado |
 |---|---|
-| Kernel de macOS 15.6.1 (24G90) | Arranca en QEMU `raspi4b`, con CPU sin criptografía y reloj de 54 MHz |
-| `launchd` y programas de usuario del ramdisk de Apple | Funcionan en QEMU |
-| Texto de arranque por HDMI y por serie | Funciona en QEMU |
+| Kernel de macOS 15.6.1 (24G90) | Arranca en una Pi 4 real y en QEMU |
+| `launchd` y programas de usuario del ramdisk de Apple | Funcionan en una Pi 4 real y en QEMU |
+| Texto de arranque por HDMI | Funciona en una Pi 4 real |
+| Registro guardado en `LOG.TXT` del pendrive | Funciona en QEMU con un puente PCIe simulado; sin probar en la placa |
 | Imagen de SD | Funciona: una Pi 4 real arrancó desde un pendrive grabado con ella |
-| USB, red, lectura de la SD desde macOS | No hay drivers |
+| USB, red y discos desde macOS | No hay drivers |
 | Más de un núcleo | Sin probar: arranca con uno |
 | Sistema completo: Finder, Safari, Ajustes, Terminal, Launchpad | No hecho. Falta el disco de macOS y los drivers |
 | macOS aligerado | No hecho: necesita antes un escritorio que arranque |
@@ -44,10 +43,12 @@ compilan de nuevo; tras cambiar `el1/`, `el2/` o `xlate/patches.py`, ejecuta con
 ## Qué deberías ver
 
 Por HDMI, usa el puerto más cercano al USB-C. Tras el arranque del firmware y la carga de 342 MB sale
-`[mon] malum-pi4 v4 monitor`, después `Darwin Kernel Version 24.6.0` y al final `enabling USB`.
+el logo y `[mon] malum-pi4 v5 monitor`, después `Darwin Kernel Version 24.6.0` y al final `enabling USB`.
 Por serie es lo mismo: 115200 baudios, GPIO 14 (TX), GPIO 15 (RX) y masa, a 3,3 V.
 
-Después de unos segundos parado, la pantalla repasa todo el registro página a página: un vídeo basta para leerlo entero.
+Cuando macOS lleva unos segundos callado, o falla, el monitor guarda todo lo mostrado en `LOG.TXT`, en el pendrive, y avisa con
+`LOG SAVED`. Solo escribe dentro de ese archivo, que ya viene creado: si lo borras, copia otra vez `build/LOG.TXT`. Si no
+puede guardarlo, repasa el registro en pantalla, página a página, para grabarlo en vídeo.
 Si se para antes, las últimas líneas (una foto vale) dicen dónde. Las que empiezan por `[mon]` son del monitor.
 
 ## Cómo funciona

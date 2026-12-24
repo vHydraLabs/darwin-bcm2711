@@ -2,14 +2,16 @@
  * unpacking the SD card payload. board_early() runs with the MMU off, so its mailbox buffer is uncached. */
 #include "mon.h"
 #include "font.h"
+#include "logo.h"
 #define GPIO 0xfe200000ULL
 #define MBOX 0xfe00b880ULL
 #define UART 0xfe201000ULL
 #define COLS 256
 #define ROWS 80
-u64 fb_base, fb_size, build_epoch = 1766600000; u32 fb_w, fb_h; static u32 fb_pitch, cols, rows, cx, cy, con_lock;
+u64 fb_base, fb_size, build_epoch = 1766600000; u32 fb_w, fb_h; static u32 fb_pitch, cols, rows, top, cx, cy, con_lock;     /* text goes in rows top..rows-1, the logo above */
 void board_halt(void);
 u32 con_on; static u8 cell[ROWS][COLS];
+static u32 disp_w, disp_h;
 static u32 mb[40] __attribute__((aligned(64)));
 
 static int mbox(void) {
@@ -36,7 +38,9 @@ static void fb_init(void) {
     static const u32 ask[] = {32, 0, 0x40003, 8, 0, 0, 0, 0};                 /* the display's own size */
     for (u32 i = 0; i < 8; i++) mb[i] = ask[i];
     u32 w = 0, h = 0; if (mbox()) { w = mb[5]; h = mb[6]; }
-    if (w < 640 || h < 480 || w > 2048 || h > 1280) { w = 1280; h = 720; }
+    disp_w = w; disp_h = h;
+    if (w < 1024 || h < 700) { w = 1280; h = 720; }                           /* no answer or VGA: the GPU scales it to the display */
+    if (w > 2048 || h > 1280) { w = 1920; h = 1080; }
     u32 req[] = {120, 0, 0x48003, 8, 0, w, h, 0x48004, 8, 0, w, h, 0x48005, 4, 0, 32, 0x48006, 4, 0, 0,
                  0x40001, 8, 0, 4096, 0, 0x40008, 4, 0, 0, 0};
     for (u32 i = 0; i < 30; i++) mb[i] = req[i];
@@ -44,6 +48,7 @@ static void fb_init(void) {
     fb_w = mb[5]; fb_h = mb[6]; fb_pitch = mb[28]; fb_base = mb[23] & 0x3fffffff; fb_size = mb[24];
     if (!fb_pitch) fb_pitch = fb_w * 4;
     cols = fb_w / 8 < COLS ? fb_w / 8 : COLS; rows = fb_h / 16 < ROWS ? fb_h / 16 : ROWS;
+    top = (fb_h >= 1000 ? LOGO_H + 60 : LOGO_H / 2 + 30) / 16 + 1;
 }
 /* The firmware may have booted from USB: put PCIe, and with it the USB controller, back in reset so that it cannot write
  * to memory any more (BRCM STB RGR1_SW_INIT_1: bridge reset, PERST#). */
@@ -67,7 +72,12 @@ void con_start(void) {                                                       /* 
     if (!fb_base) return;
     for (u32 y = 0; y < fb_h; y++) for (u32 x = 0; x < fb_w; x++) ((volatile u32 *)(fb_base + (u64)y * fb_pitch))[x] = 0xff000000;
     for (u32 y = 0; y < ROWS; y++) for (u32 x = 0; x < COLS; x++) cell[y][x] = ' ';
-    cx = cy = 0; __asm__ volatile("dsb sy"); con_on = 1;
+    u32 half = fb_h < 1000, lw = LOGO_W >> half, lh = LOGO_H >> half, x0 = (fb_w - lw) / 2, y0 = (top * 16 - lh) / 2;
+    for (u32 y = 0; y < lh; y++) for (u32 x = 0; x < lw; x++) {
+        u32 v = 0, n = 1 + half; for (u32 j = 0; j < n; j++) for (u32 i = 0; i < n; i++) { u32 u = x * n + i; v += logo[y * n + j][u / 2] >> (u & 1 ? 0 : 4) & 15; }
+        v = v * 17 / (n * n); ((volatile u32 *)(fb_base + (u64)(y0 + y) * fb_pitch))[x0 + x] = 0xff000000 | v * 0x010101;
+    }
+    cx = 0; cy = top; __asm__ volatile("dsb sy"); con_on = 1;
 }
 static int quiet_said;
 static void plot(u8 c) {
@@ -79,7 +89,7 @@ static void plot(u8 c) {
         cx = 0;
         if (++cy >= rows) {                                                  /* scroll a few lines at a time */
             u32 n = 8; cy = rows - n;
-            for (u32 y = 0; y < rows; y++) for (u32 x = 0; x < cols; x++) draw(x, y, y + n < rows ? cell[y + n][x] : ' ');
+            for (u32 y = top; y < rows; y++) for (u32 x = 0; x < cols; x++) draw(x, y, y + n < rows ? cell[y + n][x] : ' ');
         }
     }
 }
@@ -164,7 +174,12 @@ void board_status(void) {
         if (!k) logkv("board", mb[5]);
         else { logkv("power", mb[5]); if (mb[5] & 0x10001) LOG(" UNDER-VOLTAGE: use a better power supply"); }
     }
-    LOG("\n");
+    logkv("display", (u64)disp_w << 32 | disp_h); LOG("\n");
+}
+int board_xhci_firmware(void) {                                             /* VL805 at PCIe bus 1, device 0, function 0 */
+    static const u32 r[] = {32, 0, 0x30058, 4, 4, 0x100000, 0, 0};
+    for (u32 i = 0; i < 8; i++) mb[i] = r[i];
+    drop_lines((u64)mb, 64); int ok = mbox(); drop_lines((u64)mb, 64); return ok;
 }
 /* After a panic: which of the data that nobody may change did change? */
 void board_diagnose(void) {
@@ -191,36 +206,36 @@ void board_diagnose(void) {
 #define LOGMAX 0x400000u
 static u32 loglen, page; static u64 page_at, quiet_since; static int paging;
 static void show_page(void) {
-    const u8 *l = (u8 *)LOG_PA; u32 x = 0, y = 2, pages = 0; static u8 row[COLS];
+    const u8 *l = (u8 *)LOG_PA; u32 x = 0, y = top + 2, pages = 0; static u8 row[COLS];
     /* Count the pages, then draw the wanted one. */
     for (int pass = 0; pass < 2; pass++) {
-        u32 pg = 0; x = 0; y = 2;
-        if (pass) { if (page >= pages) page = 0; for (u32 r = 0; r < rows; r++) for (u32 c = 0; c < cols; c++) if (r < 2) draw(c, r, ' '); }
+        u32 pg = 0; x = 0; y = top + 2;
+        if (pass) { if (page >= pages) page = 0; for (u32 r = top; r < top + 2; r++) for (u32 c = 0; c < cols; c++) draw(c, r, ' '); }
         for (u32 i = 0; i <= loglen; i++) {
             u8 c = i < loglen ? l[i] : '\n'; int nl = c == '\n';
             if (c >= 32 && c < 127) { row[x++] = c; nl = x >= cols; }
             if (!nl) continue;
             if (pass && pg == page) { for (u32 k = 0; k < cols; k++) draw(k, y, k < x ? row[k] : ' '); }
-            x = 0; if (++y >= rows) { y = 2; pg++; }
+            x = 0; if (++y >= rows) { y = top + 2; pg++; }
         }
-        if (!pass) pages = pg + (y > 2);
+        if (!pass) pages = pg + (y > top + 2);
         else if (page == pages - 1) for (; y < rows; y++) for (u32 k = 0; k < cols; k++) draw(k, y, ' ');
     }
     static const char t[] = "=== malum-pi4 LOG: film this. Page "; u32 p = 0;
-    for (; t[p]; p++) draw(p, 0, t[p]);
-    for (int k = 0; k < 2; k++) { u32 v = k ? pages : page + 1; draw(p++, 0, '0' + v / 100 % 10); draw(p++, 0, '0' + v / 10 % 10); draw(p++, 0, '0' + v % 10); if (!k) draw(p++, 0, '/'); }
+    for (; t[p]; p++) draw(p, top, t[p]);
+    for (int k = 0; k < 2; k++) { u32 v = k ? pages : page + 1; draw(p++, top, '0' + v / 100 % 10); draw(p++, top, '0' + v / 10 % 10); draw(p++, top, '0' + v % 10); if (!k) draw(p++, top, '/'); }
     page++;
 }
 static void live(void) {                                                     /* redraw the end of the log */
     paging = 0; u32 i = loglen, n = 0; const u8 *l = (u8 *)LOG_PA;
-    while (i && n < rows - 12) if (l[--i] == '\n') n++;
-    for (u32 y = 0; y < rows; y++) for (u32 x = 0; x < cols; x++) draw(x, y, ' ');
-    cx = cy = 0; for (; i < loglen; i++) plot(l[i]);
+    while (i && n < rows - top - 12) if (l[--i] == '\n') n++;
+    for (u32 y = top; y < rows; y++) for (u32 x = 0; x < cols; x++) draw(x, y, ' ');
+    cx = 0; cy = top; for (; i < loglen; i++) plot(l[i]);
 }
 void con_putc(u8 c) {
     while (__atomic_exchange_n(&con_lock, 1, __ATOMIC_ACQUIRE)) __asm__ volatile("yield");
     quiet_since = RD(cntpct_el0); quiet_said = 0;
-    if (con_on && loglen < LOGMAX) ((u8 *)LOG_PA)[loglen++] = c;
+    if (con_on && loglen < LOGMAX && c != '\r') ((u8 *)LOG_PA)[loglen++] = c;
     if (con_on) { if (paging) live(); else plot(c); }
     __atomic_store_n(&con_lock, 0, __ATOMIC_RELEASE);
 }
@@ -229,17 +244,30 @@ static void pager(u64 hz) {
     if (!paging) { paging = 1; page = 0; page_at = 0; }
     if (now - page_at > 4 * hz) { page_at = now; show_page(); }
 }
+/* Put the log on the USB stick. What this prints must not count as macOS making progress. */
+static u32 saved, tries;
+static void save(int final) {
+    u64 q = quiet_since; int s = quiet_said; LOG("\n[mon] saving the log to LOG.TXT\n");
+    if (usb_save((u8 *)LOG_PA, loglen)) { tries = 0; LOG(final ? "[mon] LOG SAVED. You can unplug the Pi and copy LOG.TXT from the USB stick.\n" : "[mon] log saved so far; macOS goes on, do not unplug yet\n"); saved = loglen; }
+    else { tries++; saved = 0; }
+    quiet_since = q; quiet_said = s;
+}
 /* Called about once a second whatever XNU does. When nothing has been printed for a while, say where the CPU is. */
 void board_tick(Frame *f) {
     u64 hz = RD(cntfrq_el0), idle = RD(cntpct_el0) - quiet_since; static u32 said;
-    if (idle > 40 * hz && !quiet_said) {
-        if (said++ < 20) { LOG("\n[mon] quiet for 40 s"); logkv("pc", f->elr); logkv("lr", f->x[30]); logkv("spsr", f->spsr); logkv("sp", RD(sp_el1)); logkv("tpidr", RD(tpidr_el1)); LOG("\n"); }
+    if (idle > 25 * hz && !quiet_said) {
+        if (said++ < 20) { LOG("\n[mon] quiet for 25 s"); logkv("pc", f->elr); logkv("lr", f->x[30]); logkv("spsr", f->spsr); logkv("sp", RD(sp_el1)); logkv("tpidr", RD(tpidr_el1)); LOG("\n"); }
         quiet_said = 1; return;
     }
-    if (quiet_said && idle > 15 * hz) pager(hz);
+    /* macOS prints and never goes quiet, or it just did: keep the file on the stick current. */
+    static u64 last; u64 now = RD(cntpct_el0); if (!last) last = now;
+    if (tries < 3 && loglen > saved + 64 && (idle > 12 * hz || now - last > 60 * hz)) { save(quiet_said); last = RD(cntpct_el0); }
+    if (quiet_said && saved != loglen && tries >= 3 && idle > 15 * hz) pager(hz);
 }
 void board_halt(void) {
-    LOG("[mon] Stopped. Photograph this screen; in 25 s the whole log follows, page by page: film it. Then unplug the Pi.\n");
+    con_lock = 0; LOG("[mon] Stopped.\n");
+    for (tries = 0; tries < 2;) { save(1); if (saved) for (;;) __asm__ volatile("wfe"); }
+    LOG("[mon] The log is not on the stick. Photograph this screen; in 25 s the whole log follows, page by page: film it.\n");
     u64 hz = RD(cntfrq_el0), t = RD(cntpct_el0); while (RD(cntpct_el0) - t < 25 * hz) __asm__ volatile("yield");
     for (;;) pager(hz);
 }

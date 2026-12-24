@@ -331,7 +331,7 @@ void mmu_init_cpu(u32 c) {
     if (c == 0) {
         for (u64 i = 0; i < 512; i++) {
             u64 a = i << 21, io = 0xc0000000ULL + a, uart = 0xfe200000ULL + (i << 12);
-            int fb = fb_base && a + 0x200000 > fb_base && a < fb_base + fb_size;
+            int fb = (fb_base && a + 0x200000 > fb_base && a < fb_base + fb_size) || a == USB_PA;       /* uncached */
             /* Map only RAM that exists and is ours: the CPU may read ahead anywhere it finds a mapping. Code: the first 2 MiB. */
             el2_low[i] = fb ? a | 2 << 2 | 1ULL << 54 | 3 << 8 | D_AF | 1 : a < BUNDLE_END ? a | (i ? 1ULL << 54 : 0) | 3 << 8 | D_AF | 1 : 0;
             s2_uart[i] = uart == 0xfe201000 ? 0 : uart | S2_DEVICE | 2;
@@ -343,6 +343,7 @@ void mmu_init_cpu(u32 c) {
         s2_io[(0xfe200000 - 0xc0000000) >> 21] = (u64)s2_uart | 3;
         s2_l1[0] = (u64)s2_low | 3; s2_l1[1] = 0x40000000 | S2_NORMAL; s2_l1[3] = (u64)s2_io | 3;
         el2_l1[1] = 0x40000000 | 1ULL << 54 | 3 << 8 | D_AF | 1;
+        el2_l1[24] = 0x600000000ULL | 1 << 2 | 1ULL << 54 | 3 << 8 | D_AF | 1;                        /* PCIe window, for usb.c */
         el2_l1[3] = (u64)el2_io | 3; el2_l1[0] = (u64)el2_low | 3;
     }
     el2_mmu_on((u64)el2_l1, 28 | 1 << 8 | 1 << 10 | 3 << 12 | 1 << 16 | 1ULL << 31 | 1 << 23, 0x4404ff);

@@ -17,7 +17,7 @@ PHYS_BASE = KC_PA - 0x100000; VIRT_BASE = LINK_VA - 0x100000
 GUEST_PA = 0x40000000
 HVCTAB_PA, SHADOW_PA, SHADOW_SIZE = 0x400000, 0x10000000, 0x08000000
 BUNDLE_PA, BUNDLE_END, BUNDLE_MAGIC = 0x20000000, 0x3B000000, 0x34345049504D4C4D
-LOG_PA, SCRATCH_PA, CHUNK = 0x18000000, 0x18800000, 0x40000        # monitor memory between the shadow pool and the payload
+LOG_PA, SCRATCH_PA, USB_PA, CHUNK = 0x18000000, 0x18800000, 0x18A00000, 0x40000        # monitor memory between the shadow pool and the payload
 VGIC_PA, IO_BASE = 0xFC800000, 0xFC000000
 ENTRY_VA = 0xFFFFFE0007D82488
 CONFIG = """# macOS 15.6.1 on a Raspberry Pi 4 (2 GB or more)
@@ -33,6 +33,11 @@ uart_2ndstage=1
 gpu_mem=64
 disable_overscan=1
 hdmi_force_hotplug=1
+# 1080p at 60 Hz on both ports, also when the display does not say what it supports
+hdmi_group:0=1
+hdmi_mode:0=16
+hdmi_group:1=1
+hdmi_mode:1=16
 """
 q = lambda *a: struct.pack(f"<{len(a)}Q", *a)
 up = lambda v, a: (v + a - 1) & -a
@@ -108,8 +113,9 @@ def write_sd(o, fw, img):
     """A one-partition FAT32 SD card image, written directly: no mounting, no root, no extra tools."""
     (o / "config.txt").write_text(CONFIG)
     shutil.copyfile(o / "monitor.img", o / "malum.img")     # for copying onto an existing card
+    (o / "LOG.TXT").write_bytes(b"malum-pi4 log\n".ljust(1 << 20, b"\n"))       # el2/usb.c fills it in
     files = {n: (fw / n).read_bytes() for n in ("start4.elf", "fixup4.dat", "bcm2711-rpi-4-b.dtb", "LICENCE.broadcom")}
-    files.update({"config.txt": CONFIG.encode(), "malum.img": (o / "monitor.img").read_bytes(), "macos15.bin": (o / "macos15.bin").read_bytes()})
+    files.update({"config.txt": CONFIG.encode(), "malum.img": (o / "monitor.img").read_bytes(), "macos15.bin": (o / "macos15.bin").read_bytes(), "LOG.TXT": (o / "LOG.TXT").read_bytes()})
     size = up(sum(map(len, files.values())) + (48 << 20), 1 << 20); start = 1 << 20
     mbr = bytearray(512); struct.pack_into("<BBBBBBBBII", mbr, 446, 0x80, 0xFE, 0xFF, 0xFF, 0x0C, 0xFE, 0xFF, 0xFF, start // 512, size // 512); mbr[510:] = b"\x55\xaa"
     with open(img, "w+b") as h:
@@ -143,7 +149,7 @@ def main():
     struct.pack_into("<Q", ba, 0x478, mem); (o / "bootargs.bin").write_bytes(ba)
     d = dict(GUEST_PA=GUEST_PA, GUEST_SIZE=a.ram_top - GUEST_PA, HVCTAB_PA=HVCTAB_PA, SHADOW_PA=SHADOW_PA, SHADOW_SIZE=SHADOW_SIZE,
              MON_END=SHADOW_PA + SHADOW_SIZE, STUB_PA=stub_pa, STUB_VA=LINK_VA + kc, STUB_SIZE=st, VGIC_PA=VGIC_PA,
-             BUNDLE_PA=BUNDLE_PA, BUNDLE_END=BUNDLE_END, LOG_PA=LOG_PA, SCRATCH_PA=SCRATCH_PA, BUNDLE_MAGIC=BUNDLE_MAGIC, KENTRY_PA=KC_PA + ENTRY_VA - LINK_VA, BOOTARGS_PA=ba_pa)
+             BUNDLE_PA=BUNDLE_PA, BUNDLE_END=BUNDLE_END, LOG_PA=LOG_PA, SCRATCH_PA=SCRATCH_PA, USB_PA=USB_PA, BUNDLE_MAGIC=BUNDLE_MAGIC, KENTRY_PA=KC_PA + ENTRY_VA - LINK_VA, BOOTARGS_PA=ba_pa)
     (o / "layout.h").write_text("".join(f"#define {k} {v:#x}ULL\n" for k, v in d.items()))
     X = "aarch64-linux-gnu-"; pre = HERE / "prebuilt"
     if not shutil.which(X + "gcc"):                      # no cross compiler (a Mac, for example): use the monitor built for this layout
