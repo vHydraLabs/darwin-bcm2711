@@ -1,11 +1,6 @@
 # darwin-bcm2711
 Booting macOS 15 (XNU / Darwin 24.6.0) on the Raspberry Pi 4B (BCM2711) via binary translation &amp; custom EL2 stub.
-# xnu-rpi4
-
-![Target](https://shields.io)
-![Kernel](https://shields.io)
-![License](https://shields.io)
-![Status](https://shields.io)
+# darwin-bcm2711
 
 Experimental port of Apple's XNU kernel (**Darwin 24.6.0 / macOS 15.6.1**) running natively on the **Raspberry Pi 4 Model B (BCM2711 / Cortex-A72)** via binary translation and a minimal EL2 hypervisor stub.
 
