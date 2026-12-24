@@ -5,14 +5,15 @@ Adaptación a la Raspberry Pi 4 (BCM2711, Cortex-A72) de la idea de
 
 ## Estado
 
-**Todavía no hay escritorio, y nada de esto se ha probado en una Raspberry Pi física.**
+**Todavía no hay escritorio.** En una Raspberry Pi 4 física, la primera versión arrancó el kernel y llegó a `launchd`, donde
+falló por la caché de instrucciones. La v2 lo corrige; ese arreglo solo se ha probado en QEMU.
 
 | Parte | Estado |
 |---|---|
 | Kernel de macOS 15.6.1 (24G90) | Arranca en QEMU `raspi4b`, con CPU sin criptografía y reloj de 54 MHz |
 | `launchd` y programas de usuario del ramdisk de Apple | Funcionan en QEMU |
 | Texto de arranque por HDMI y por serie | Funciona en QEMU |
-| Imagen de SD | Se crea; su contenido arranca en QEMU cargado en memoria. El firmware real de la Pi no se ha probado |
+| Imagen de SD | Funciona: una Pi 4 real arrancó desde un pendrive grabado con ella |
 | USB, red, lectura de la SD desde macOS | No hay drivers |
 | Más de un núcleo | Sin probar: arranca con uno |
 | Sistema completo: Finder, Safari, Ajustes, Terminal, Launchpad | No hecho. Falta el disco de macOS y los drivers |
@@ -53,7 +54,8 @@ Si se para antes, las últimas líneas (una foto vale) dicen dónde. Las que emp
   este chip, y emula el GICv3, el reloj y las instrucciones restantes.
 - `el1/`: SHA-1 y AES por software que sustituyen a los del kernel.
 - `pack.py`: monta todo. `--run 60 --bundle` lo arranca en QEMU 10.1 en vez de crear la SD.
-- `tools/`, `tests/`: depuración y pruebas.
+- `tools/`, `tests/`: depuración y pruebas. QEMU no simula cachés: `tools/icache_check.c` es un complemento suyo que avisa
+  si se ejecuta código que un Cortex-A72 real podría no ver.
 
 ## Seguridad
 

@@ -140,6 +140,16 @@ static u64 *shadow_slot(Space *s, u64 va, int leaf_level, int create) {
     }
 }
 
+/* Apple's CPUs keep the instruction cache coherent, so XNU never cleans code it has just written. The A72 fetches from
+ * L2, behind the data cache: do it for XNU whenever a page becomes executable. Returns 1 if anything was cleaned. */
+static int clean_code(u64 e, u64 len) {
+    u64 pa = e & OA48;
+    if ((e >> 53 & 3) == 3 || !guest_ram(pa)) return 0;
+    for (u64 a = pa; a < pa + len; a += 64) __asm__ volatile("dc cvau, %0" ::"r"(a));
+    return 1;
+}
+static void drop_icache(void) { __asm__ volatile("dsb ish\nic ialluis\ndsb ish\nisb"); }
+
 static void install(Space *s, u64 va, Walk *w) {
     va &= VA47;
     for (int again = 0; again < 2; again++) {
@@ -147,20 +157,26 @@ static void install(Space *s, u64 va, Walk *w) {
             u64 *e = shadow_slot(s, va, 2, 1);
             if (e) {
                 u64 old = *e, base = va & ~0x1fffffULL;
-                *e = (w->pa + (base & (w->size - 1))) | leaf_bits(w) | 1; DSB();
+                u64 v = (w->pa + (base & (w->size - 1))) | leaf_bits(w) | 1;
+                if (old != v && clean_code(v, 0x200000)) drop_icache();
+                *e = v; DSB();
                 if ((old & 3) == 3 && old != poison_entry(!s->priv, 2)) { tlbi_all(); free_tree(old & OA48, 3, !s->priv); }
                 return;
             }
         } else if (shadow_slot(s, va, 3, 1)) {
             /* Copy every valid neighbour in this 2 MiB: a TLB may load entries ahead of use. */
-            u64 *t = (u64 *)((u64)shadow_slot(s, va, 3, 0) & ~0xfffULL), base = va & ~0x1fffffULL, hi = s == &kspace ? ~VA47 : 0;
+            u64 *t = (u64 *)((u64)shadow_slot(s, va, 3, 0) & ~0xfffULL), base = va & ~0x1fffffULL, hi = s == &kspace ? ~VA47 : 0; int code = 0;
             for (u64 o = 0; o < 0x200000;) {
                 Walk n; lookup(s, hi | base | o, &n);
                 u64 step = s->tg16 ? 0x4000 : 0x1000;
                 if (!n.fault && n.size <= 0x4000)
-                    for (u64 k = 0; k < step; k += PAGE) t[(o + k) >> 12] = (n.pa + ((o + k) & (n.size - 1))) | leaf_bits(&n) | 3;
+                    for (u64 k = 0; k < step; k += PAGE) {
+                        u64 v = (n.pa + ((o + k) & (n.size - 1))) | leaf_bits(&n) | 3;
+                        if (t[(o + k) >> 12] != v) { if (clean_code(v, PAGE)) code = 1; DSB(); t[(o + k) >> 12] = v; }
+                    }
                 o += step;
             }
+            if (code) drop_icache();
             DSB(); return;
         }
         flush_everything(); /* pool exhausted: start over, as a TLB would */

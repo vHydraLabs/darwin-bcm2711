@@ -46,6 +46,8 @@ def temps(used, n): return [r for r in range(9, 31) if r not in used and r != 18
 
 def lse_stub(w):
     """LL/SC words equivalent to an LSE atomic, without the branch back; None if w is not one."""
+    if w & 0xFFFFFFE0 == 0xD50B7520:                       # IC IVAU: XNU leaves out the data cache clean an A72 needs first
+        return [0xD50B7B20 | w & 31, 0xD5033B9F, w]
     sz, rs, rn, rt = w >> 30, w >> 16 & 31, w >> 5 & 31, w & 31
     sf = 0x80000000 if sz == 3 else 0
     ORR = 0x2A0003E0 | sf

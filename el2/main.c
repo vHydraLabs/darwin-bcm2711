@@ -41,9 +41,8 @@ static void hypercall(Frame *f) {
     }
     case 0x84000008: LOG("[mon] SYSTEM_OFF\n"); /* fallthrough */
     case 0x84000009:
-        LOG("[mon] reset\n");
-        MMIO(0xfe10001c) = 0x5a000000 | (fn == 0x84000008 ? 0x555 : 0) | 0x20; MMIO(0xfe100024) = 0x5a00000a;
-        MMIO(0xfe10001c) = 0x5a000020;
+        /* Stay here instead of looping, so that a panic can be read on the screen. */
+        LOG("\n[mon] macOS asked to restart (see above for the reason). Stopped: take a photo, then unplug the Pi.\n");
         for (;;) __asm__ volatile("wfi");
     case 0xc1000000 ... 0xc1000006: case 0xc10000f0:            /* paravirtual PAC keys: nothing to hold; XNU needs x4 kept */
         r = 0; break;
@@ -146,7 +145,7 @@ void el2_main(u64 c) {
     if (c == 0) board_early();
     /* XNU's reset code runs with its MMU off; HCR_EL2.DC keeps those accesses cacheable and coherent. */
     mmu_init_cpu(c);
-    if (c == 0) { con_start(); LOG("\n[mon] malum-pi4 monitor, EL2"); logkv("midr", RD(midr_el1)); logkv("mmfr0", RD(id_aa64mmfr0_el1)); logkv("cntfrq", RD(cntfrq_el0)); logkv("fb", fb_base); LOG("\n"); board_unpack(); }
+    if (c == 0) { con_start(); LOG("\n[mon] malum-pi4 v2 monitor, EL2"); logkv("midr", RD(midr_el1)); logkv("mmfr0", RD(id_aa64mmfr0_el1)); logkv("cntfrq", RD(cntfrq_el0)); logkv("fb", fb_base); LOG("\n"); board_unpack(); }
     WR(cptr_el2, 0x33ff); WR(hstr_el2, 0); WR(mdcr_el2, 0); WR(cpacr_el1, 3 << 20); WR(vpidr_el2, RD(midr_el1)); WR(vmpidr_el2, 0x80000000 | c);
     gic_init_cpu(c); ISB();
     enter_guest(c ? cpu_entry[c] : KENTRY_PA, c ? cpu_ctx[c] : BOOTARGS_PA);
