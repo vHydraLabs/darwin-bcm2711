@@ -72,7 +72,7 @@ def device_tree(raw, a, mem_size, freq, rd, tc):
         p = f"/device-tree/cpus/cpu{i}"
         for k in ("timebase-frequency", "clock-frequency", "fixed-frequency"): dt.set(p, k, q(freq))
         dt.set(p, "state", b"waiting\0" if i else b"running\0")
-    if a.disk: dt.set_u32(C + "/asmb", "lp-sip1", 1)            # what "csrutil authenticated-root disable" sets on a Mac
+    if a.disk: dt.set_u32(C + "/asmb", "lp-sip1", 1); dt.put_u64(C + "/asmb", "lp-sip0", 0x2)     # like "csrutil authenticated-root disable" and "--without fs"
     io = "/device-tree/arm-io"
     dt.set(io, "ranges", q(0, IO_BASE, 0x100000000 - IO_BASE))
     dt.set(io + "/uart0", "reg", q(0xFE201000 - IO_BASE, 0x1000))
