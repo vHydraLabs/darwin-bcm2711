@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Download what the boot needs, from Apple's and Raspberry Pi's own servers: fetch.py OUTDIR
 Only the needed members of the 17 GB IPSW are read (about 210 MB, HTTP ranges)."""
-import ctypes, ctypes.util, hashlib, struct, subprocess, sys, urllib.request, zlib
+import ctypes, ctypes.util, hashlib, re, struct, subprocess, sys, zlib
 from pathlib import Path
 IPSW = "https://updates.cdn-apple.com/2025SummerFCS/fullrestores/093-10809/CFD6DD38-DAF0-40DA-854F-31AAD1294C6F/UniversalMac_15.6.1_24G90_Restore.ipsw"
 FW = "https://raw.githubusercontent.com/raspberrypi/firmware/stable/boot/"
 SHA = {"kernel_raw.img": "333e6c7e8a8082f9a2cc6ce021a5664e6cdc2b5eac2f34b822886c844a6b91f8", "dt.bin": "7a21df685d4010c82dcb8f060bcc387f257d31cf3ee4f13bec9618936ba85e60", "ramdisk.bin": "fbc040474f31f927fdb07f1ad47c23e3d1593741b02751249a2b95d5ca55f708"}
 
-def rng(a, b): return urllib.request.urlopen(urllib.request.Request(IPSW, headers={"Range": f"bytes={a}-{b}"}), timeout=120).read()
+def curl(*a): return subprocess.run(["curl", "-fsS", "--retry", "5", *a], check=True, stdout=subprocess.PIPE).stdout
+def rng(a, b): return curl("-r", f"{a}-{b}", IPSW)
 def directory():
-    n = int(urllib.request.urlopen(urllib.request.Request(IPSW, method="HEAD")).headers["Content-Length"])
+    n = int(re.findall(rb"(?im)^content-length: *(\d+)", curl("-I", IPSW))[-1])
     t = rng(n - 70000, n - 1); i = t.rfind(b"PK\5\6"); cs, co = struct.unpack("<II", t[i + 12:i + 20]); j = t.rfind(b"PK\6\6")
     if j >= 0 and co == 0xFFFFFFFF: cs, co = struct.unpack("<QQ", t[j + 40:j + 56])
     c = rng(co, co + cs - 1); p = 0; out = {}
@@ -38,9 +39,11 @@ def im4p(b):
     for _ in range(4): s, n = tlv(p); out.append(b[s:s + n]); p = s + n
     d = out[3]
     if d[:3] == b"bvx":
-        L = ctypes.CDLL(ctypes.util.find_library("lzfse") or "liblzfse.so.1"); o = ctypes.create_string_buffer(160 << 20)
-        L.lzfse_decode_buffer.restype = ctypes.c_size_t
-        n = L.lzfse_decode_buffer(o, ctypes.c_size_t(len(o)), d, ctypes.c_size_t(len(d)), None); d = o.raw[:n]
+        N = ctypes.c_size_t; o = ctypes.create_string_buffer(160 << 20)
+        if sys.platform == "darwin":                     # part of macOS; 0x801 = COMPRESSION_LZFSE
+            f = ctypes.CDLL("/usr/lib/libcompression.dylib").compression_decode_buffer; tail = (None, ctypes.c_int(0x801))
+        else: f = ctypes.CDLL(ctypes.util.find_library("lzfse") or "liblzfse.so.1").lzfse_decode_buffer; tail = (None,)
+        f.restype = N; n = f(o, N(len(o)), d, N(len(d)), *tail); d = o.raw[:n]
     return d
 def main():
     o = Path(sys.argv[1]); o.mkdir(parents=True, exist_ok=True); z = None

@@ -9,9 +9,8 @@ Every word of __TEXT_EXEC the A72 cannot run becomes one of:
 Outputs: kernel image, stub blob (RX, loaded at the end of the kernelcache) and HVC table (u32 count, words).
 """
 from __future__ import annotations
-import argparse, struct, subprocess
+import argparse, array, hashlib, json, os, shutil, struct, subprocess
 from pathlib import Path
-import numpy as np
 from patches import PATCHES, REPLACE
 
 KC_VA = 0xFFFFFE0007004000
@@ -121,6 +120,21 @@ def lse_stub(w):
         return pre + loop + out + [0xF9400000 | 0 << 10 | 31 << 5 | o1, 0xF9400000 | 1 << 10 | 31 << 5 | o2, 0x910003FF | n << 10]
     return None
 
+PRE = Path(__file__).resolve().parents[1] / "prebuilt"
+SAVE = bool(os.environ.get("SAVE_PREBUILT"))
+def known_undecodable(words):
+    """The same answer without LLVM: prebuilt/ has one bit per distinct word of the 24G90 kernel, in sorted order."""
+    key = hashlib.sha256(array.array("I", words).tobytes()).digest()
+    if shutil.which("llvm-mc") and (SAVE or not (PRE / "undecodable.bin").exists()):
+        bad = undecodable(words); bits = bytearray((len(words) + 7) // 8)
+        for i, w in enumerate(words): bits[i >> 3] |= (w in bad) << (i & 7)
+        if SAVE: (PRE / "undecodable.bin").write_bytes(key + bits)
+        return bad
+    d = (PRE / "undecodable.bin").read_bytes()
+    if d[:32] != key and shutil.which("llvm-mc"): return undecodable(words)
+    if d[:32] != key: raise SystemExit("prebuilt/undecodable.bin belongs to another kernel or patch set; install LLVM to compute it again")
+    return {w for i, w in enumerate(words) if d[32 + (i >> 3)] >> (i & 7) & 1}
+
 def undecodable(words):
     """Subset of `words` LLVM rejects for a Cortex-A72 without the crypto extension."""
     bad = set(); n = 4; parts = [words[i::n] for i in range(n)]; procs = []
@@ -172,9 +186,9 @@ def main():
         got, = struct.unpack_from("<I", kc, at - KC_VA)
         if got != old: raise SystemExit(f"{what}: found {got:#010x} at {at:#x}, expected {old:#010x} (not 24G90?)")
         struct.pack_into(f"<{len(new)}I", kc, at - KC_VA, *new)
-    text = np.frombuffer(kc, "<u4", fz // 4, fo).copy()
-    uniq = [int(x) for x in np.unique(text)]
-    bad = undecodable(uniq)
+    text = array.array("I", bytes(kc[fo:fo + fz])); assert text.itemsize == 4
+    uniq = sorted(set(text))
+    bad = known_undecodable(uniq)
     act, table = {}, []
     for w in uniq:
         if w == 0 or w >> 16 == 0: continue                                          # padding, UDF
@@ -183,17 +197,18 @@ def main():
         elif lse_stub(w) is not None: act[w] = ("stub", lse_stub(w))
         elif is_sys_hvc(w): act[w] = ("hvc", None)
         elif w in bad: act[w] = ("bad", None)
-    keys = np.array(sorted(act), dtype="<u4"); hits = np.nonzero(np.isin(text, keys))[0]
+    hits = [i for i, w in enumerate(text) if w in act]
     # Constant tables sit between functions. A word that is neither an A72 instruction nor one we handle marks
     # its surroundings as data, and data must stay as it is.
-    odd = np.isin(text, np.array(sorted(w for w in bad if (w not in act or act[w][0] == "bad") and not emulated(w)), dtype="<u4"))
+    odd_words = {w for w in bad if (w not in act or act[w][0] == "bad") and not emulated(w)}
+    odd = bytearray(w in odd_words for w in text)
     stubs = bytearray(); cnt = {"1:1": 0, "stub": 0, "hvc": 0, "data": 0}; idx = {}; census = {}
     skipped = {}
-    for i in hits.tolist():
-        w = int(text[i]); k, r = act[w]
+    for i in hits:
+        w = text[i]; k, r = act[w]
         if k == "bad" and not emulated(w): continue
         certain = w >> 24 == 0xD5 or w in (0xD65F0BFF, 0xD65F0FFF, 0xD69F0BFF, 0xD69F0FFF) or w & 0xFFE0FC00 == 0x9AC03000
-        if not certain and odd[max(0, i - 6):i + 7].any(): cnt["data"] += 1; skipped[va + 4 * i] = w; continue
+        if not certain and any(odd[max(0, i - 6):i + 7]): cnt["data"] += 1; skipped[va + 4 * i] = w; continue
         if k == "bad": k = "hvc"
         pc = va + 4 * i; cnt[k] += 1
         if k == "1:1": text[i] = r
@@ -226,12 +241,15 @@ def main():
 def build_el1(out):
     """Compile el1/*.c into one position-independent blob; returns it with the offsets of its functions."""
     src = sorted((Path(__file__).resolve().parents[1] / "el1").glob("*.c")); elf = out / "el1.elf"; X = "aarch64-linux-gnu-"
+    if not shutil.which(X + "gcc"): return (PRE / "el1.bin").read_bytes(), json.loads((PRE / "el1.json").read_text())
     subprocess.run([X + "gcc", "-O2", "-Wall", "-ffreestanding", "-nostdlib", "-fPIC", "-static", "-ffixed-x18", "-mgeneral-regs-only", "-mcpu=cortex-a72",
                     "-mno-outline-atomics", "-fno-stack-protector", "-Wl,-Ttext=0,--build-id=none,-e,0", *src, "-o", elf], check=True)
     if b" U " in subprocess.run([X + "nm", elf], capture_output=True, check=True).stdout: raise SystemExit("el1: undefined symbol")
     subprocess.run([X + "objcopy", "-O", "binary", "-j", ".text", "-j", ".rodata", elf, out / "el1.bin"], check=True)
     names = subprocess.run([X + "nm", elf], capture_output=True, text=True, check=True).stdout.split("\n")
-    return (out / "el1.bin").read_bytes(), {l.split()[2]: int(l.split()[0], 16) for l in names if " T " in l}
+    code, entry = (out / "el1.bin").read_bytes(), {l.split()[2]: int(l.split()[0], 16) for l in names if " T " in l}
+    if SAVE: (PRE / "el1.bin").write_bytes(code); (PRE / "el1.json").write_text(json.dumps(entry) + "\n")
+    return code, entry
 
 def find_vectors(kc, va, fo, fz):
     """ExceptionVectorsBase: the adrp/add x0 right before `add x0,x0,x22; sub x0,x0,x23; msr vbar_el1,x0`."""

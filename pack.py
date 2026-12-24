@@ -4,10 +4,11 @@
   pack.py --kc KERNEL.img --dt DEVICETREE.bin --out build [--ramdisk RD --trustcache TC] [--run SECONDS]
 """
 from __future__ import annotations
-import argparse, os, shlex, struct, subprocess, sys, time
+import argparse, os, shlex, shutil, struct, subprocess, sys, time
 from pathlib import Path
 HERE = Path(__file__).resolve().parent; sys.path.insert(0, str(HERE / "xlate"))
 from appledt import DeviceTree
+import fat32
 from nvram import NVRAMBootSpec, empty_bank
 
 LINK_VA, KC_PA = 0xFFFFFE0007004000, 0x41004000          # equal modulo 32 MiB (XNU maps the kernel with L2 blocks)
@@ -78,23 +79,19 @@ def write_bundle(files, out):
     for f, pa in files: n = Path(f).stat().st_size; parts.append((off, pa, n, f)); off = up(off + n, 4096)
     assert BUNDLE_PA + off <= 0x3B000000, "payload does not fit below the GPU's memory"
     with open(out, "wb") as h:
-        h.write(q(BUNDLE_MAGIC, len(parts), *(x for p in parts for x in p[:3])))
+        h.write(q(BUNDLE_MAGIC, len(parts), int(time.time()), *(x for p in parts for x in p[:3])))
         for o, _, _, f in parts: h.seek(o); h.write(Path(f).read_bytes())
         h.truncate(off)
 
 def write_sd(o, fw, img):
-    """A one-partition FAT32 SD card image, made with mtools (no root needed)."""
+    """A one-partition FAT32 SD card image, written directly: no mounting, no root, no extra tools."""
     (o / "config.txt").write_text(CONFIG)
-    src = [fw / n for n in ("start4.elf", "fixup4.dat", "bcm2711-rpi-4-b.dtb", "LICENCE.broadcom")]
-    src += [o / "config.txt", o / "malum.img", o / "macos15.bin"]
-    (o / "malum.img").write_bytes((o / "monitor.img").read_bytes())
-    size = up(sum(f.stat().st_size for f in src) + (48 << 20), 1 << 20); start = 1 << 20
-    with open(img, "wb") as h:
-        mbr = bytearray(512); struct.pack_into("<BBBBBBBBII", mbr, 446, 0x80, 0xFE, 0xFF, 0xFF, 0x0C, 0xFE, 0xFF, 0xFF, start // 512, size // 512); mbr[510:] = b"\x55\xaa"
-        h.write(mbr); h.truncate(start + size)
-    at = f"{img}@@{start}"
-    subprocess.run(["mformat", "-i", at, "-F", "-v", "MALUMPI4", "-T", str(size // 512), "-h", "255", "-s", "63", "-H", str(start // 512), "::"], check=True)
-    subprocess.run(["mcopy", "-i", at, *map(str, src), "::"], check=True)
+    files = {n: (fw / n).read_bytes() for n in ("start4.elf", "fixup4.dat", "bcm2711-rpi-4-b.dtb", "LICENCE.broadcom")}
+    files.update({"config.txt": CONFIG.encode(), "malum.img": (o / "monitor.img").read_bytes(), "macos15.bin": (o / "macos15.bin").read_bytes()})
+    size = up(sum(map(len, files.values())) + (48 << 20), 1 << 20); start = 1 << 20
+    mbr = bytearray(512); struct.pack_into("<BBBBBBBBII", mbr, 446, 0x80, 0xFE, 0xFF, 0xFF, 0x0C, 0xFE, 0xFF, 0xFF, start // 512, size // 512); mbr[510:] = b"\x55\xaa"
+    with open(img, "w+b") as h:
+        h.write(mbr); h.truncate(start + size); fat32.write(h, start, size, files, label="MALUMPI4")
 
 def main():
     ap = argparse.ArgumentParser(); A = ap.add_argument
@@ -124,13 +121,18 @@ def main():
     struct.pack_into("<Q", ba, 0x478, mem); (o / "bootargs.bin").write_bytes(ba)
     d = dict(GUEST_PA=GUEST_PA, GUEST_SIZE=a.ram_top - GUEST_PA, HVCTAB_PA=HVCTAB_PA, SHADOW_PA=SHADOW_PA, SHADOW_SIZE=SHADOW_SIZE,
              MON_END=SHADOW_PA + SHADOW_SIZE, STUB_PA=stub_pa, STUB_VA=LINK_VA + kc, STUB_SIZE=st, VGIC_PA=VGIC_PA,
-             BUNDLE_PA=BUNDLE_PA, BUNDLE_MAGIC=BUNDLE_MAGIC, KENTRY_PA=KC_PA + ENTRY_VA - LINK_VA, BOOTARGS_PA=ba_pa, BUILD_EPOCH=int(time.time()))
+             BUNDLE_PA=BUNDLE_PA, BUNDLE_MAGIC=BUNDLE_MAGIC, KENTRY_PA=KC_PA + ENTRY_VA - LINK_VA, BOOTARGS_PA=ba_pa)
     (o / "layout.h").write_text("".join(f"#define {k} {v:#x}ULL\n" for k, v in d.items()))
-    X = "aarch64-linux-gnu-"
-    subprocess.run([X + "gcc", "-O2", "-Wall", "-Wextra", "-Wno-misleading-indentation", "-Wno-unused-parameter", "-ffreestanding", "-nostdlib", "-fno-stack-protector", "-fno-pic", "-no-pie",
+    X = "aarch64-linux-gnu-"; pre = HERE / "prebuilt"
+    if not shutil.which(X + "gcc"):                      # no cross compiler (a Mac, for example): use the monitor built for this layout
+        if (pre / "layout.h").read_text() != (o / "layout.h").read_text(): raise SystemExit("prebuilt/monitor.img does not fit these options; install aarch64-linux-gnu-gcc")
+        shutil.copyfile(pre / "monitor.img", o / "monitor.img")
+    else: subprocess.run([X + "gcc", "-O2", "-Wall", "-Wextra", "-Wno-misleading-indentation", "-Wno-unused-parameter", "-ffreestanding", "-nostdlib", "-fno-stack-protector", "-fno-pic", "-no-pie",
                     "-mcpu=cortex-a72", "-mgeneral-regs-only", "-mno-outline-atomics", "-mstrict-align", "-fno-tree-loop-distribute-patterns", "-fno-omit-frame-pointer",
                     "-I", o, "-T", HERE / "el2/link.ld", "-Wl,--no-warn-rwx-segments,--build-id=none", *sorted((HERE / "el2").glob("*.[cS]")), "-o", o / "monitor.elf", "-lgcc"], check=True)
-    subprocess.run([X + "objcopy", "-O", "binary", o / "monitor.elf", o / "monitor.img"], check=True)
+    if shutil.which(X + "gcc"): subprocess.run([X + "objcopy", "-O", "binary", o / "monitor.elf", o / "monitor.img"], check=True)
+    if os.environ.get("SAVE_PREBUILT"):
+        for n in ("monitor.img", "layout.h"): shutil.copyfile(o / n, pre / n)
     files += [(o / "kernel.img", KC_PA), (o / "stubs.bin", stub_pa), (o / "dt.bin", dt_pa), (o / "bootargs.bin", ba_pa), (o / "hvctab.bin", HVCTAB_PA)]
     if a.sd or a.bundle: write_bundle(files, o / "macos15.bin")
     if a.sd: write_sd(o, a.firmware, a.sd)

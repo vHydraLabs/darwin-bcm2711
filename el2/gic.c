@@ -101,7 +101,7 @@ int gic_mmio(u64 ipa, int write, u64 *v) {
     }
     if (o >= 0x1f0000 && o < 0x1f1000) {                       /* PL031 clock: the Pi has none; seconds since the build */
         u32 r = o & 0xfff; static const u8 id[8] = {0x31, 0x10, 0x04, 0, 0x0d, 0xf0, 0x05, 0xb1};
-        if (!write) *v = r == 0 ? BUILD_EPOCH + RD(cntpct_el0) / RD(cntfrq_el0) : r == 0xc ? 1 : r >= 0xfe0 ? id[(r - 0xfe0) / 4] : 0;
+        if (!write) *v = r == 0 ? build_epoch + RD(cntpct_el0) / RD(cntfrq_el0) : r == 0xc ? 1 : r >= 0xfe0 ? id[(r - 0xfe0) / 4] : 0;
         return 1;
     }
     return 0;

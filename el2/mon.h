@@ -14,7 +14,7 @@ void putch(char c); void puts_(const char *s); void hex(u64 v); void logkv(const
 #define LOG(s) puts_(s)
 void lock(void); void unlock(void);
 /* board.c */
-extern u64 fb_base, fb_size; void board_early(void); void con_start(void); void con_putc(u8 c); int board_unpack(void);
+extern u64 fb_base, fb_size, build_epoch; void board_early(void); void con_start(void); void con_putc(u8 c); int board_unpack(void);
 /* mmu.c */
 void mmu_init_cpu(u32 cpu); u64 mmu_sysreg_read(u32 reg); void mmu_sysreg_write(u32 reg, u64 v);
 enum { R_SCTLR, R_TTBR0, R_TTBR1, R_TCR };

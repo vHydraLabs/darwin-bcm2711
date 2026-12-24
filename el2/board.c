@@ -7,7 +7,7 @@
 #define UART 0xfe201000ULL
 #define COLS 256
 #define ROWS 80
-u64 fb_base, fb_size; static u32 fb_w, fb_h, fb_pitch, cols, rows, cx, cy, con_lock;
+u64 fb_base, fb_size, build_epoch = 1766600000; static u32 fb_w, fb_h, fb_pitch, cols, rows, cx, cy, con_lock;
 u32 con_on; static u8 cell[ROWS][COLS];
 static u32 mb[40] __attribute__((aligned(64)));
 
@@ -77,14 +77,15 @@ void con_putc(u8 c) {
     __atomic_store_n(&con_lock, 0, __ATOMIC_RELEASE);
 }
 
-/* The SD card payload: {magic, count, {offset, address, size}...}, loaded by the firmware at BUNDLE_PA. */
+/* The SD card payload: {magic, count, build time, {offset, address, size}...}, loaded by the firmware at BUNDLE_PA. */
 int board_unpack(void) {
     u64 *h = (u64 *)BUNDLE_PA;
     for (u64 a = BUNDLE_PA; a < BUNDLE_PA + 4096; a += 64) __asm__ volatile("dc ivac, %0" ::"r"(a));
     DSB();
     if (h[0] != BUNDLE_MAGIC) return 0;
+    build_epoch = h[2];
     for (u64 n = 0; n < h[1]; n++) {
-        u64 s = BUNDLE_PA + h[2 + 3 * n], d = h[3 + 3 * n], len = (h[4 + 3 * n] + 63) & ~63ULL;
+        u64 s = BUNDLE_PA + h[3 + 3 * n], d = h[4 + 3 * n], len = (h[5 + 3 * n] + 63) & ~63ULL;
         LOG("[mon] load"); logkv("to", d); logkv("size", len); LOG("\n");
         for (u64 i = 0; i < len; i += 64) __asm__ volatile("dc ivac, %0" ::"r"(s + i));
         DSB();

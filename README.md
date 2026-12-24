@@ -22,18 +22,20 @@ El arranque termina en `restored_external`, el programa de restauración de Appl
 
 ## Crear la SD
 
-Hace falta una Pi 4 de 2 GB o más, una SD de 1 GB o más y un Linux Debian/Ubuntu (o WSL en Windows).
+Hace falta una Pi 4 de 2 GB o más, una SD de 1 GB o más y un Mac o un Linux con Python 3.9 o posterior y `curl`.
 
 ```bash
-sudo apt install gcc-aarch64-linux-gnu llvm python3-numpy liblzfse1 mtools curl
+bash build.sh
 ```
 
-```bash
-./build.sh
-```
+En un Mac no hay que instalar nada más; si falta Python, macOS ofrece instalarlo (`xcode-select --install`).
+En Debian/Ubuntu (o WSL) hace falta además `sudo apt install liblzfse1`.
 
 Descarga unos 180 MB de los servidores de Apple y del repositorio de firmware de Raspberry Pi, y crea
 `build/malum-pi4-sd.img`. Grábala con Raspberry Pi Imager («Usar imagen personalizada»). **Grabarla borra la SD.**
+
+`prebuilt/` contiene el monitor y las piezas propias ya compiladas. Si están `aarch64-linux-gnu-gcc` y LLVM, se
+compilan de nuevo; tras cambiar `el1/`, `el2/` o `xlate/patches.py`, ejecuta con `SAVE_PREBUILT=1` para actualizarlo.
 
 ## Qué deberías ver
 
@@ -61,6 +63,6 @@ en un Mac cifra el Secure Enclave.
 
 ## Créditos y licencias
 
-ProjectMalum (Cam396, MIT, `LICENSE.malum`): `xlate/appledt.py`, `xlate/nvram.py` y muchas de las ideas.
+ProjectMalum (Cam396, MIT, `LICENSE.malum`): `xlate/appledt.py`, `xlate/nvram.py`, `xlate/fat32.py` y muchas de las ideas.
 Fuente font8x8 de Daniel Hepper (dominio público). El repositorio no incluye archivos de Apple: se descargan de Apple
 al construir. No distribuyas la imagen resultante.
