@@ -1,0 +1,66 @@
+# malum-pi4: macOS 15.6.1 en una Raspberry Pi 4
+
+Adaptación a la Raspberry Pi 4 (BCM2711, Cortex-A72) de la idea de
+[ProjectMalum](https://github.com/Cam396/ProjectMalum), que arranca macOS 27 en la Raspberry Pi 5.
+
+## Estado
+
+**Todavía no hay escritorio, y nada de esto se ha probado en una Raspberry Pi física.**
+
+| Parte | Estado |
+|---|---|
+| Kernel de macOS 15.6.1 (24G90) | Arranca en QEMU `raspi4b`, con CPU sin criptografía y reloj de 54 MHz |
+| `launchd` y programas de usuario del ramdisk de Apple | Funcionan en QEMU |
+| Texto de arranque por HDMI y por serie | Funciona en QEMU |
+| Imagen de SD | Se crea; su contenido arranca en QEMU cargado en memoria. El firmware real de la Pi no se ha probado |
+| USB, red, lectura de la SD desde macOS | No hay drivers |
+| Más de un núcleo | Sin probar: arranca con uno |
+| Sistema completo: Finder, Safari, Ajustes, Terminal, Launchpad | No hecho. Falta el disco de macOS y los drivers |
+| macOS aligerado | No hecho: necesita antes un escritorio que arranque |
+
+El arranque termina en `restored_external`, el programa de restauración de Apple, que se queda esperando al USB.
+
+## Crear la SD
+
+Hace falta una Pi 4 de 2 GB o más, una SD de 1 GB o más y un Linux Debian/Ubuntu (o WSL en Windows).
+
+```bash
+sudo apt install gcc-aarch64-linux-gnu llvm python3-numpy liblzfse1 mtools curl
+```
+
+```bash
+./build.sh
+```
+
+Descarga unos 180 MB de los servidores de Apple y del repositorio de firmware de Raspberry Pi, y crea
+`build/malum-pi4-sd.img`. Grábala con Raspberry Pi Imager («Usar imagen personalizada»). **Grabarla borra la SD.**
+
+## Qué deberías ver
+
+Por HDMI, usa el puerto más cercano al USB-C. Tras el arranque del firmware y la carga de 265 MB sale
+`[mon] malum-pi4 monitor`, después `Darwin Kernel Version 24.6.0` y al final `enabling USB`.
+Por serie es lo mismo: 115200 baudios, GPIO 14 (TX), GPIO 15 (RX) y masa, a 3,3 V.
+
+Si se para antes, las últimas líneas (una foto vale) dicen dónde. Las que empiezan por `[mon]` son del monitor.
+
+## Cómo funciona
+
+- `xlate/`: traduce el kernel de Apple para máquinas virtuales. El Cortex-A72 no tiene PAC, LSE ni criptografía:
+  cada instrucción que falta se cambia por otra, por un bucle LL/SC o por una llamada al monitor.
+- `el2/`: el monitor, en EL2. Copia las tablas de páginas de 16 KB de macOS a otras de 4 KB, que son las que admite
+  este chip, y emula el GICv3, el reloj y las instrucciones restantes.
+- `el1/`: SHA-1 y AES por software que sustituyen a los del kernel.
+- `pack.py`: monta todo. `--run 60 --bundle` lo arranca en QEMU 10.1 en vez de crear la SD.
+- `tools/`, `tests/`: depuración y pruebas.
+
+## Seguridad
+
+Es un experimento, no un sistema para datos reales. `xlate/patches.py` desactiva la comprobación del disco raíz
+firmado, la de arranque seguro y la de integridad del código criptográfico, y cifra con una clave fija y pública lo que
+en un Mac cifra el Secure Enclave.
+
+## Créditos y licencias
+
+ProjectMalum (Cam396, MIT, `LICENSE.malum`): `xlate/appledt.py`, `xlate/nvram.py` y muchas de las ideas.
+Fuente font8x8 de Daniel Hepper (dominio público). El repositorio no incluye archivos de Apple: se descargan de Apple
+al construir. No distribuyas la imagen resultante.
