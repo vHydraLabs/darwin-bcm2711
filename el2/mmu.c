@@ -326,17 +326,18 @@ static u64 s2_l1[512] __attribute__((aligned(4096))), s2_low[512] __attribute__(
 static u64 el2_l1[512] __attribute__((aligned(4096))), el2_io[512] __attribute__((aligned(4096)));
 void el2_mmu_on(u64 ttbr, u64 tcr, u64 mair);
 #define S2_NORMAL (0xfULL << 2 | 3 << 6 | 3 << 8 | D_AF | 1)
+#define S2_UNCACHED (5ULL << 2 | 3 << 6 | 3 << 8 | D_AF | 1)
 #define S2_DEVICE (1ULL << 2 | 3 << 6 | D_AF | 1)
 void mmu_init_cpu(u32 c) {
     if (c == 0) {
         for (u64 i = 0; i < 512; i++) {
             u64 a = i << 21, io = 0xc0000000ULL + a, uart = 0xfe200000ULL + (i << 12);
-            int fb = (fb_base && a + 0x200000 > fb_base && a < fb_base + fb_size) || a == USB_PA;       /* uncached */
+            int screen = fb_base && a + 0x200000 > fb_base && a < fb_base + fb_size, fb = screen || a == USB_PA;       /* uncached */
             /* Map only RAM that exists and is ours: the CPU may read ahead anywhere it finds a mapping. Code: the first 2 MiB. */
             el2_low[i] = fb ? a | 2 << 2 | 1ULL << 54 | 3 << 8 | D_AF | 1 : a < BUNDLE_END ? a | (i ? 1ULL << 54 : 0) | 3 << 8 | D_AF | 1 : 0;
             s2_uart[i] = uart == 0xfe201000 ? 0 : uart | S2_DEVICE | 2;
             /* The page-table walker reads the shadow tables through stage 2; the guest may not write them. */
-            s2_low[i] = a >= SHADOW_PA && a < MON_END ? a | (S2_NORMAL & ~(2ULL << 6)) : 0;
+            s2_low[i] = a >= SHADOW_PA && a < MON_END ? a | (S2_NORMAL & ~(2ULL << 6)) : screen ? a | S2_UNCACHED : 0;
             s2_io[i] = io < 0xfc000000 ? 0 : io == VGIC_PA || io == 0xff800000 ? 0 : io | S2_DEVICE;
             el2_io[i] = io < 0xfc000000 ? 0 : io | 1 << 2 | 1ULL << 54 | 3 << 8 | D_AF | 1;
         }

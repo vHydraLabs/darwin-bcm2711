@@ -16,6 +16,7 @@ void lock(void) {
 void unlock(void) { __atomic_store_n(&serving, serving + 1, __ATOMIC_RELEASE); }
 
 static void dump(Frame *f, const char *why) {
+    if (f->spsr & 15) con_show(1);
     puts_("\n[mon] "); puts_(why); logkv("cpu", cpuid()); logkv("esr2", RD(esr_el2)); logkv("far2", RD(far_el2));
     logkv("hpfar", RD(hpfar_el2)); logkv("elr", f->elr); logkv("spsr", f->spsr);
     puts_("\n[mon]"); logkv("esr1", RD(esr_el1)); logkv("far1", RD(far_el1)); logkv("elr1", RD(elr_el1)); logkv("vbar", RD(vbar_el1)); puts_("\n");
@@ -132,6 +133,9 @@ void handle_sync(Frame *f) {
                 static int n; if (n++ < 60) { LOG("[mon] EL0 undefined"); logkv("insn", w); logkv("pc", pc); logkv("pa", pa); logkv("ttbr0", mmu_sysreg_read(R_TTBR0)); LOG("\n"); if (n < 4) { dump(f, "user registers"); user_stack(f->x[29], pc); } }
                 f->elr = back + 4; f->spsr = bs;
             }
+        } else if (imm == 0x801) {                               /* el1/display.c: 0 describes the framebuffer, 1 takes it over */
+            if (f->x[0] == 1) con_show(0);
+            f->x[0] = fb_base; f->x[1] = (u64)fb_h << 32 | fb_w; f->x[2] = fb_pitch;
         } else if (imm >= 0x1000 && imm - 0x1000 < *(u32 *)HVCTAB_PA) {
             u64 pc = f->elr - 4; u32 w = ((u32 *)HVCTAB_PA)[1 + imm - 0x1000];
             int r = emulate(f, w, 0, pc, f->spsr);

@@ -8,9 +8,10 @@
 #define UART 0xfe201000ULL
 #define COLS 256
 #define ROWS 80
-u64 fb_base, fb_size, build_epoch = 1766600000; u32 fb_w, fb_h; static u32 fb_pitch, cols, rows, top, cx, cy, con_lock;     /* text goes in rows top..rows-1, the logo above */
+u64 fb_base, fb_size, build_epoch = 1766600000; u32 fb_w, fb_h, fb_pitch; static u32 cols, rows, top, cx, cy, con_lock;     /* text goes in rows top..rows-1, the logo above */
 void board_halt(void);
-u32 con_on; static u8 cell[ROWS][COLS];
+u32 con_on; static u32 hidden;                                                /* macOS draws on the screen itself (el1/display.c) */
+static u8 cell[ROWS][COLS];
 static u32 disp_w, disp_h;
 static u32 mb[40] __attribute__((aligned(64)));
 
@@ -236,11 +237,19 @@ void con_putc(u8 c) {
     while (__atomic_exchange_n(&con_lock, 1, __ATOMIC_ACQUIRE)) __asm__ volatile("yield");
     quiet_since = RD(cntpct_el0); quiet_said = 0;
     if (con_on && loglen < LOGMAX && c != '\r') ((u8 *)LOG_PA)[loglen++] = c;
-    if (con_on) { if (paging) live(); else plot(c); }
+    if (con_on && !hidden) { if (paging) live(); else plot(c); }
     __atomic_store_n(&con_lock, 0, __ATOMIC_RELEASE);
 }
+/* Hand the screen to macOS, or take it back to show the end of the log. */
+void con_show(int on) {
+    if (!con_on || hidden == !on) return;
+    hidden = !on; if (!on) return;
+    for (u32 y = 0; y < fb_h; y++) for (u32 x = 0; x < fb_w; x++) ((volatile u32 *)(fb_base + (u64)y * fb_pitch))[x] = 0xff000000;
+    for (u32 y = 0; y < ROWS; y++) for (u32 x = 0; x < COLS; x++) cell[y][x] = ' ';
+    live();
+}
 static void pager(u64 hz) {
-    u64 now = RD(cntpct_el0); if (!con_on) return;
+    u64 now = RD(cntpct_el0); if (!con_on || hidden) return;
     if (!paging) { paging = 1; page = 0; page_at = 0; }
     if (now - page_at > 4 * hz) { page_at = now; show_page(); }
 }
@@ -265,14 +274,16 @@ void board_tick(Frame *f) {
     if (quiet_said && saved != loglen && tries >= 3 && idle > 15 * hz) pager(hz);
 }
 void board_halt(void) {
-    con_lock = 0; LOG("[mon] Stopped.\n");
+    con_lock = 0; con_show(1); LOG("[mon] Stopped.\n");
     for (tries = 0; tries < 2;) { save(1); if (saved) for (;;) __asm__ volatile("wfe"); }
     LOG("[mon] The log is not on the stick. Photograph this screen; in 25 s the whole log follows, page by page: film it.\n");
     u64 hz = RD(cntfrq_el0), t = RD(cntpct_el0); while (RD(cntpct_el0) - t < 25 * hz) __asm__ volatile("yield");
     for (;;) pager(hz);
 }
 void board_watch(u8 c) {                                                     /* XNU's early panics end here, without a reset call */
-    static const char end[] = "MACH Reboot"; static u32 k;
+    static const char end[] = "MACH Reboot", panic[] = "panic(cpu"; static u32 k, q;
+    q = c == (u8)panic[q] ? q + 1 : c == (u8)panic[0];
+    if (q == sizeof panic - 1) { q = 0; con_show(1); }
     k = c == (u8)end[k] ? k + 1 : c == (u8)end[0];
     if (k == sizeof end - 1) { board_diagnose(); board_halt(); }
 }

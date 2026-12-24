@@ -35,4 +35,11 @@ REPLACE = [
     (0xFFFFFE000A1850E0, 0xFFFFFE000A1699E0, "SHA512_compress_hwassist -> corecrypto's plain version"),
     (0xFFFFFE000A1AD5B0, "sha1_compress", "SHA1_compress -> el1/sha1.c"),
     (0xFFFFFE0008F751BC, "hw_crypt", "AppleVPKeyStore _hw_crypt -> el1/hw_crypt.c"),
+    # The Pi's framebuffer as a display: el1/display.c
+    (0xFFFFFE0008CD9938, "dsp_gpu_start", "AppleParavirtGPU::start"),
+    (0xFFFFFE0008CD004C, "dsp_shared", "AppleParavirtDisplay::setupSharedState"),
+    (0xFFFFFE0008CCF884, "dsp_online", "AppleParavirtDisplay::handleHostInterrupt"),
+    (0xFFFFFE0008CD45EC, "dsp_swap", "AppleParavirtDisplay::program_hardware_swap_gated"),
+    (0xFFFFFE0008CD50C4, "dsp_cursor", "AppleParavirtDisplay::program_hardware_cursor_gated"),
+    (0xFFFFFE0008CD3064, "dsp_tick", "AppleParavirtDisplay::start_hardware, block of the frame timer"),
 ]
