@@ -6,7 +6,9 @@ Adaptación a la Raspberry Pi 4 (BCM2711, Cortex-A72) de la idea de
 ## Estado
 
 **Todavía no hay escritorio.** En una Raspberry Pi 4 física, la primera versión arrancó el kernel y llegó a `launchd`, donde
-falló por la caché de instrucciones. La v2 lo corrige; ese arreglo solo se ha probado en QEMU.
+falló por la caché de instrucciones. La v2 lo corrige, pero en la
+placa se paró antes, por un dato dañado en memoria. La v3 comprueba cada bloque al arrancar y, si macOS falla, dice qué
+cambió; solo se ha probado en QEMU.
 
 | Parte | Estado |
 |---|---|

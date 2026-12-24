@@ -149,9 +149,8 @@ serror: SAVE
     bl handle_serror
     b restore_and_eret
 fatal0: SAVE
-    bl handle_fatal
-1:  wfe
-    b 1b
+    bl handle_fatal                              /* returns only for a guarded access */
+    b restore_and_eret
 
 /* One vector register to/from a 16-byte buffer: qget(n, buf), qput(n, buf) */
 .global qget

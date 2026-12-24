@@ -22,7 +22,8 @@ static void dump(Frame *f, const char *why) {
     for (int i = 0; i < 31; i++) { if (i % 4 == 0) puts_("  "); logkv("x", i); putch(':'); hex(f->x[i]); if (i % 4 == 3) puts_("\n"); }
     puts_("\n");
 }
-void handle_fatal(Frame *f) { dump(f, "fault in EL2"); for (;;) __asm__ volatile("wfe"); }
+volatile u32 probing;                                            /* 1: skip a faulting access in EL2, 2: it faulted */
+void handle_fatal(Frame *f) { if (probing) { probing = 2; f->elr += 4; return; } dump(f, "fault in EL2"); for (;;) __asm__ volatile("wfe"); }
 void handle_serror(Frame *f) { dump(f, "SError"); }
 void handle_irq(Frame *f) { (void)f; gic_irq(); }
 
@@ -42,7 +43,7 @@ static void hypercall(Frame *f) {
     case 0x84000008: LOG("[mon] SYSTEM_OFF\n"); /* fallthrough */
     case 0x84000009:
         /* Stay here instead of looping, so that a panic can be read on the screen. */
-        LOG("\n[mon] macOS asked to restart (see above for the reason). Stopped: take a photo, then unplug the Pi.\n");
+        LOG("\n[mon] macOS asked to restart (see above for the reason).\n"); board_diagnose();
         for (;;) __asm__ volatile("wfi");
     case 0xc1000000 ... 0xc1000006: case 0xc10000f0:            /* paravirtual PAC keys: nothing to hold; XNU needs x4 kept */
         r = 0; break;
@@ -65,7 +66,7 @@ static u64 mmio(Frame *f, u64 ipa, int wr, u32 bytes, u64 v) {
     if (wr && bytes < 8) v &= (1ULL << 8 * bytes) - 1;
     if (ipa >> 12 == UART >> 12) {                               /* XNU's serial port, mirrored on the display */
         if (!wr) return MMIO(ipa & ~3ULL);
-        MMIO(ipa & ~3ULL) = v; if (ipa == UART) con_putc(v);
+        MMIO(ipa & ~3ULL) = v; if (ipa == UART) { con_putc(v); board_watch(v); }
         return v;
     }
     if (!gic_mmio(ipa, wr, &v)) { v = 0; if (warned++ < 40) { LOG("[mon] unmapped"); logkv(wr ? "write" : "read", ipa); logkv("pc", f->elr); LOG("\n"); } }
@@ -145,7 +146,7 @@ void el2_main(u64 c) {
     if (c == 0) board_early();
     /* XNU's reset code runs with its MMU off; HCR_EL2.DC keeps those accesses cacheable and coherent. */
     mmu_init_cpu(c);
-    if (c == 0) { con_start(); LOG("\n[mon] malum-pi4 v2 monitor, EL2"); logkv("midr", RD(midr_el1)); logkv("mmfr0", RD(id_aa64mmfr0_el1)); logkv("cntfrq", RD(cntfrq_el0)); logkv("fb", fb_base); LOG("\n"); board_unpack(); }
+    if (c == 0) { con_start(); LOG("\n[mon] malum-pi4 v3 monitor, EL2"); logkv("midr", RD(midr_el1)); logkv("mmfr0", RD(id_aa64mmfr0_el1)); logkv("cntfrq", RD(cntfrq_el0)); logkv("fb", fb_base); board_status(); if (!board_unpack()) LOG("[mon] no payload, or it is from another version\n"); }
     WR(cptr_el2, 0x33ff); WR(hstr_el2, 0); WR(mdcr_el2, 0); WR(cpacr_el1, 3 << 20); WR(vpidr_el2, RD(midr_el1)); WR(vmpidr_el2, 0x80000000 | c);
     gic_init_cpu(c); ISB();
     enter_guest(c ? cpu_entry[c] : KENTRY_PA, c ? cpu_ctx[c] : BOOTARGS_PA);

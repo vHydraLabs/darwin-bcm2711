@@ -4,7 +4,7 @@
   pack.py --kc KERNEL.img --dt DEVICETREE.bin --out build [--ramdisk RD --trustcache TC] [--run SECONDS]
 """
 from __future__ import annotations
-import argparse, os, shlex, shutil, struct, subprocess, sys, time
+import argparse, os, shlex, shutil, struct, subprocess, sys, time, zlib
 from pathlib import Path
 HERE = Path(__file__).resolve().parent; sys.path.insert(0, str(HERE / "xlate"))
 from appledt import DeviceTree
@@ -15,7 +15,7 @@ LINK_VA, KC_PA = 0xFFFFFE0007004000, 0x41004000          # equal modulo 32 MiB (
 PHYS_BASE = KC_PA - 0x100000; VIRT_BASE = LINK_VA - 0x100000
 GUEST_PA = 0x40000000
 HVCTAB_PA, SHADOW_PA, SHADOW_SIZE = 0x400000, 0x10000000, 0x08000000
-BUNDLE_PA, BUNDLE_MAGIC = 0x20000000, 0x31345049504D4C4D
+BUNDLE_PA, BUNDLE_MAGIC = 0x20000000, 0x33345049504D4C4D
 VGIC_PA, IO_BASE = 0xFC800000, 0xFC000000
 ENTRY_VA = 0xFFFFFE0007D82488
 CONFIG = """# macOS 15.6.1 on a Raspberry Pi 4 (2 GB or more)
@@ -75,13 +75,26 @@ def device_tree(raw, a, mem_size, freq, rd, tc):
 
 def write_bundle(files, out):
     """One file for the firmware to load at BUNDLE_PA; the monitor copies its parts into place."""
-    off, parts = 4096, []
-    for f, pa in files: n = Path(f).stat().st_size; parts.append((off, pa, n, f)); off = up(off + n, 4096)
-    assert BUNDLE_PA + off <= 0x3B000000, "payload does not fit below the GPU's memory"
+    off, parts, crc = 4096, [], []
+    for f, pa in files:
+        d = Path(f).read_bytes(); d += bytes(-len(d) % 4096); parts.append((off, pa, Path(f).stat().st_size, d)); off += len(d)
+        crc += [zlib.crc32(d[i:i + 4096]) for i in range(0, len(d), 4096)]
+    end = up(off + 4 * len(crc), 4096); assert BUNDLE_PA + end <= 0x3B000000, "payload does not fit below the GPU's memory"
+    checks = [(o + a, pa + a, up(n, 8)) for o, pa, size, d in parts for a, n in constant(pa, size, d)]
     with open(out, "wb") as h:
-        h.write(q(BUNDLE_MAGIC, len(parts), int(time.time()), *(x for p in parts for x in p[:3])))
-        for o, _, _, f in parts: h.seek(o); h.write(Path(f).read_bytes())
-        h.truncate(off)
+        h.write(q(BUNDLE_MAGIC, len(parts), int(time.time()), off, len(checks), end, 0, 0, *(x for p in parts for x in p[:3]), *(x for c in checks for x in c)))
+        for o, _, _, d in parts: h.seek(o); h.write(d)
+        h.write(struct.pack(f"<{len(crc)}I", *crc)); h.truncate(end)
+
+def constant(pa, size, d):
+    """The byte ranges of a part that neither XNU nor the monitor may modify: kernel text, stubs, device tree."""
+    if pa != KC_PA: return [(0, size)] if KC_PA < pa < KC_PA + 0x5000000 and size not in (0x1000,) and size < 0x1000000 else []
+    p = 32
+    for _ in range(struct.unpack_from("<I", d, 16)[0]):
+        c, s = struct.unpack_from("<II", d, p)
+        if c == 0x19 and d[p + 8:p + 24].rstrip(b"\0") == b"__TEXT_EXEC": return [struct.unpack_from("<2Q", d, p + 40)]
+        p += s
+    return []
 
 def write_sd(o, fw, img):
     """A one-partition FAT32 SD card image, written directly: no mounting, no root, no extra tools."""
