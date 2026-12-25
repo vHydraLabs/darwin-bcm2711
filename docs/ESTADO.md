@@ -2,6 +2,7 @@
 
 - **Pi 4 real:** el monitor, el kernel de macOS 15.6.1 y el ramdisk arrancan. La prueba de gráficos (`dsptest=1`) se ve por HDMI a 1920x1080. LOG.TXT se guarda en el pendrive. Mouse y teclado todavía no funcionan: falta el driver USB para macOS.
 - **macOS completo desde el disco (QEMU):** con 4 núcleos, macOS llega a la **pantalla de inicio de sesión completa** (fondo, hora, nombre y contraseña), dibujada por WindowServer con el compositor por software. Esto fue en QEMU con un Cortex-A76 (`PI4_CPU=cortex-a76-arm-cpu`), que tiene las instrucciones atómicas (LSE). Con el Cortex-A72 de la Pi, el mismo arranque es mucho más lento: el monitor emula unos 27 millones de atómicas una por una y, en 20 minutos, no pasa de la pantalla negra.
+- **Atómicas en el A72:** la primera vez que una atómica LSE (CAS, SWP, LDADD...) o un LDAPUR/STLUR de la caché compartida de dyld pasa por el monitor, el monitor la reemplaza por un salto a una versión ARMv8.0 (LDXR/STXR) en una página propia, mapeada en todos los programas que usan esa caché (`el2/tramp.c`, `el2/lse.c`). Cada sitio pasa por el monitor una vez en lugar de millones: en 20 minutos de arranque en QEMU con el A72, unas 4500 atómicas emuladas (930 trampolines) contra 5,2 millones antes. Con la máquina menos cargada, WindowServer dibujó su primer cuadro a los 5 minutos (antes no llegaba en 20). La lista de páginas libres de la caché (`el2/cachegaps.h`) sale de `tools/cachegaps.py` y sirve solo para la caché de 24G90.
 - **Arreglos de esta etapa:**
   - El monitor ahora maneja 4 núcleos: el timer de cada núcleo, un candado para el USB y el disco, y una tabla del kernel propia para cada núcleo que arranca.
   - Se borró el nodo `/vram` del device tree. Vacío, hacía esperar para siempre a IOSurface.
@@ -13,7 +14,7 @@
   - Los parches de `el2/emul.c` comparan más palabras: el de AppKit también se aplicaba en configd y mDNSResponder, que se caían sin parar.
 - **Próximos pasos:**
   - Lograr el inicio de sesión automático con la cuenta `pi`. loginwindow lo intenta solo en su primer arranque, y WindowServer se cae una vez durante el arranque.
-  - Que las atómicas no pasen por el monitor en el A72. En la Pi real, cada una cuesta mucho menos que en QEMU, así que puede que alcance tal como está.
+  - Las instrucciones AES de corecrypto (`ccaes_arm_encrypt_cbc` y otras) son ahora lo que más pasa por el monitor en el A72.
   - Probar en la Pi real el pendrive con macOS completo. Ya se puede armar en un Mac con `bash build.sh --completo`
     (ver `docs/GUIA.md`); el camino del Mac todavía no se probó en un Mac de verdad.
 - **GPU (`gpu/`):** hay un driver V3D probado contra un modelo, pero nunca corrió en hardware real. Para probarlo en la Pi, copiar `gpu/boot/gpu-test.img` al pendrive con el nombre `malum.img`.

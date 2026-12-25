@@ -29,11 +29,16 @@ enum { R_SCTLR, R_TTBR0, R_TTBR1, R_TCR };
 int mmu_abort(Frame *f, u64 esr, u64 va); void mmu_tlbi(u32 op1, u32 crm, u32 op2, u64 arg);
 /* guest VA -> PA with the rights of `el0`; returns 0 and a DFSC in *fsc on failure */
 u64 guest_va(u64 va, int write, int el0, u32 *fsc); u64 mmu_at(u64 va, u32 op2);
-void mmu_forget(u64 va); void mmu_refetch(u64 pa);
+void mmu_forget(u64 va); void mmu_refetch(u64 pa); u64 mmu_alloc_page(void);
 void inject_abort(Frame *f, u32 ec_low, u32 iss, u64 far, u64 pc, u64 spsr);
 /* gic.c */
 void gic_init_cpu(u32 cpu); void gic_irq(Frame *f); int gic_sysreg(u32 key, int read, u64 *v); int gic_mmio(u64 ipa, int write, u64 *v); void gic_msi(u32 id); void gic_debug(void);
 /* emul.c */
 int emulate(Frame *f, u32 w, int el0, u64 pc, u64 spsr); /* 1 done, 0 unknown, 2 abort already injected */
+extern u64 emul_count[4];
+/* tramp.c */
+#define TRAMP_REGION 0x180000000ULL               /* where XNU puts the shared region of arm64 programs */
+void tramp_patch(u64 pc, u32 w); u64 tramp_pa(s64 off); int tramp_page(u32 i, s64 *off); int tramp_cache_at(u64 pa);
+s64 mmu_cache_slide(void); u64 mmu_min_slide(void); void mmu_forget_tramp(s64 off);
 void qget(u64 n, void *buf); void qput(u64 n, const void *buf);
 void enter_guest(u64 pc, u64 x0) __attribute__((noreturn));

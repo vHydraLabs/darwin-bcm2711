@@ -285,7 +285,7 @@ int emulate(Frame *f, u32 w, int el0, u64 pc, u64 spsr) {
     int r = 0; u32 top = w >> 24;
     if (el0 && one_to_one(w) && rewrite_page(pc, f)) return 1; /* run the rewritten page */
     if (top == 0xd5) r = sysreg(f, w, el0);
-    else if ((w & 0x3b000000) == 0x38000000 || (w & 0x3f000000) == 0x08000000 || (w & 0x3f000000) == 0x19000000) { r = atomics(f, w, el0, pc, spsr); emul_count[el0 ? 0 : 2]++; }
+    else if ((w & 0x3b000000) == 0x38000000 || (w & 0x3f000000) == 0x08000000 || (w & 0x3f000000) == 0x19000000) { r = atomics(f, w, el0, pc, spsr); emul_count[el0 ? 0 : 2]++; if (r == 1 && el0) tramp_patch(pc, w); }
     else if ((top & 0x7f) == 0x1e && (w >> 22 & 3) == 3) r = fp16(f, w);
     else if (top == 0x4e || top == 0x5e || top == 0xce || top == 0x0e || top == 0x2e || top == 0x6e) { if (el0 && (top == 0x5e || top == 0xce)) patch_page(pc, f); r = crypto(w); emul_count[el0 ? 1 : 3]++; }
     if (r == 1 && el0) WR(elr_el1, pc + 4);
