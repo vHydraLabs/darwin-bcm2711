@@ -114,7 +114,13 @@ void crash_report(void) {
     u32 fsc; u64 th = RD(tpidr_el1), pa = th ? guest_va(th + 0xf8, 0, 0, &fsc) : 0; if (!pa) return;
     u64 ss = *(u64 *)pa; pa = ss ? guest_va(ss, 0, 0, &fsc) : 0; if (!pa) return;
     u64 *r = (u64 *)(pa + 8);
-    LOG("\n[mon] crash"); logkv("pc", r[32]); logkv("lr", r[30]); logkv("sp", r[31]); logkv("x0", r[0]); logkv("x1", r[1]); logkv("x2", r[2]); logkv("x8", r[8]); logkv("x16", r[16]); LOG("\n");
+    LOG("\n[mon] crash");
+    u64 tro = guest_va(th + 0x3d8, 0, 0, &fsc), pr = 0;                  /* thread -> its read-only part -> proc: its name */
+    if (tro) { u64 t = *(u64 *)tro, q = t ? guest_va(t + 0x18, 0, 0, &fsc) : 0; if (q) pr = *(u64 *)q; }
+    u64 nm = pr ? guest_va(pr + 0x5cc, 0, 0, &fsc) : 0;
+    if (nm) { putch(' '); for (int i = 0; i < 16 && ((char *)nm)[i]; i++) putch(((char *)nm)[i]); }
+    logkv("pc", r[32]); logkv("lr", r[30]); logkv("sp", r[31]); logkv("far", r[34]); logkv("esr", (u32)r[35]);
+    logkv("x0", r[0]); logkv("x1", r[1]); logkv("x8", r[8]); logkv("x16", r[16]); logkv("x19", r[19]); logkv("x20", r[20]); logkv("x21", r[21]); logkv("x22", r[22]); LOG("\n");
     user_stack(r[29], r[32]);
 }
 static void stage2_abort(Frame *f, u64 esr) {

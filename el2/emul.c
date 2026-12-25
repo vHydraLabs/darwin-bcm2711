@@ -124,6 +124,13 @@ static const struct { u32 at, n; u32 from[8], to[8]; const char *what; u32 ret; 
        didRunThisBoot is not there yet. When WindowServer restarts, a new loginwindow finds it and shows the login form.
        It now always counts as the first run. */
     {0xe5c, 5, {0x91085800, 0x910143e1, 0x94033b6d, 0x34000180, 0x52802008}, {0x91085800, 0x910143e1, 0x94033b6d, 0xd503201f, 0x52802008}, "loginwindow: auto-login on every run", 0, 0, 0},
+    /* SkyLight's WSCAWindowBacking::PopulateFlattenedContent flattens a window with the Metal compositor, which the
+       software compositor does not have (WSGetCompositorMetal() is NULL): WindowServer crashed when the user session
+       started. A window is never flattened now, which is how the software compositor draws it anyway. */
+    {0xef8, 8, {0xaa1703e0, 0xd2800001, 0x97fb8671, 0x34000c60, 0xf941ce60, 0xb4000080, 0xf9419261, 0x940596fe}, {0xaa1703e0, 0xd2800001, 0x97fb8671, 0x14000063, 0xf941ce60, 0xb4000080, 0xf9419261, 0x940596fe}, "WindowServer: windows are not flattened without Metal", 0, 0, 0},
+    /* The other way into it: a window already being flattened, whose representation is not an IOSurface, goes to the
+       Metal compositor too. It is unflattened instead (the same call as above, reason 1). */
+    {0x048, 8, {0xaa0003f8, 0xf941a668, 0x39490108, 0xf9401800, 0x7100051f, 0x54001481, 0xf9403800, 0xf9019a60}, {0xaa0003f8, 0xf941a668, 0x39490108, 0xf9401800, 0x7100051f, 0x540001a1, 0xf9403800, 0xf9019a60}, "WindowServer: no Metal flattening", 0, 0, 0},
 };
 static int user_patches(volatile u32 *p, u32 pc, u64 *x0) {
     int done = 0;
