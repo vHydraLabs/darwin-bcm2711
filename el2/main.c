@@ -153,7 +153,11 @@ void el2_main(u64 c) {
     if (c == 0) board_early();
     /* XNU's reset code runs with its MMU off; HCR_EL2.DC keeps those accesses cacheable and coherent. */
     mmu_init_cpu(c);
-    if (c == 0) { con_start(); LOG("\n[mon] malum-pi4 v6 monitor, EL2"); logkv("midr", RD(midr_el1)); logkv("mmfr0", RD(id_aa64mmfr0_el1)); logkv("cntfrq", RD(cntfrq_el0)); logkv("fb", fb_base); logkv("w", fb_w); logkv("h", fb_h); board_status(); if (!board_unpack()) { LOG("[mon] macos15.bin is missing, damaged, or from another version: copy both files again\n"); board_halt(); } if (*(u32 *)(HVCTAB_PA + 0xffc)) vdisk_init(); }
+    if (c == 0) { con_start(); LOG("\n[mon] malum-pi4 v6 monitor, EL2"); logkv("midr", RD(midr_el1)); logkv("mmfr0", RD(id_aa64mmfr0_el1)); logkv("cntfrq", RD(cntfrq_el0)); logkv("fb", fb_base); logkv("w", fb_w); logkv("h", fb_h); board_status();
+#ifdef GPU_TEST                                                 /* gpu/boot: test the graphics processor instead of starting macOS */
+        void gpu_test(void); gpu_test(); board_halt();
+#endif
+        if (!board_unpack()) { LOG("[mon] macos15.bin is missing, damaged, or from another version: copy both files again\n"); board_halt(); } if (*(u32 *)(HVCTAB_PA + 0xffc)) vdisk_init(); }
     WR(cptr_el2, 0x33ff); WR(hstr_el2, 0); WR(mdcr_el2, 0); WR(cpacr_el1, 3 << 20); WR(vpidr_el2, RD(midr_el1)); WR(vmpidr_el2, 0x80000000 | c);
     gic_init_cpu(c); ISB();
     enter_guest(c ? cpu_entry[c] : KENTRY_PA, c ? cpu_ctx[c] : BOOTARGS_PA);

@@ -155,6 +155,9 @@ static uint32_t run_tile(struct render *r, uint32_t at, uint32_t end, int column
         const uint32_t length = b[0] == V3DX(STORE_TILE_BUFFER_GENERAL_opcode)   ? V3DX(STORE_TILE_BUFFER_GENERAL_length)
                                 : b[0] == V3DX(LOAD_TILE_BUFFER_GENERAL_opcode)  ? V3DX(LOAD_TILE_BUFFER_GENERAL_length)
                                 : b[0] == V3DX(CLEAR_TILE_BUFFERS_opcode)        ? V3DX(CLEAR_TILE_BUFFERS_length)
+                                : b[0] == V3DX(PRIM_LIST_FORMAT_opcode)          ? V3DX(PRIM_LIST_FORMAT_length)
+                                : b[0] == V3DX(SET_INSTANCEID_opcode)            ? V3DX(SET_INSTANCEID_length)
+                                : b[0] == V3DX(BRANCH_TO_IMPLICIT_TILE_LIST_opcode) ? V3DX(BRANCH_TO_IMPLICIT_TILE_LIST_length)
                                                                                  : 1;
         if (!gpu_read(m, at, b, length)) return 0;
         at += length;
@@ -223,6 +226,12 @@ static uint32_t run_tile(struct render *r, uint32_t at, uint32_t end, int column
         case V3DX(RETURN_FROM_SUB_LIST_opcode):
             if (!sub) complain(m, "Return from sub-list outside one");
             return at;
+        /* geometry: the binned triangles would change the tile here */
+        case V3DX(PRIM_LIST_FORMAT_opcode):
+        case V3DX(SET_INSTANCEID_opcode):
+        case V3DX(BRANCH_TO_IMPLICIT_TILE_LIST_opcode):
+            if (!loaded || !sub) complain(m, "geometry before End of loads or outside the tile's list");
+            break;
         default:
             complain(m, "packet %u in a tile list", b[0]);
             return at;
@@ -390,7 +399,7 @@ static bool known(bool core, uint32_t reg, bool write) {
     static const uint16_t core_rw[] = {0x18, 0x24, 0x30, 0x34, 0x38, INT_CLR, INT_MSK_SET, INT_MSK_CLR, 0x100, 0x104, 0x15c, 0x160,
                                        0x164, 0x168, 0x16c, 0x170, 0x174, 0x308, 0x30c, 0x804, 0x904, 0x908, 0x90c, 0x910,
                                        0x914, 0x918, 0x91c};
-    static const uint16_t core_r[] = {0x00, 0x04, 0x08, INT_STS, INT_MSK_STS, 0x108, 0x10c, 0x110, 0x114, 0x300, 0x304, 0x800, 0x900};
+    static const uint16_t core_r[] = {0x00, 0x04, 0x08, INT_STS, INT_MSK_STS, 0x108, 0x10c, 0x110, 0x114, 0x300, 0x304, 0x800, 0x900, 0xf04, 0xf08, 0xf0c, 0xf10, 0xf20};
     const uint16_t *rw = core ? core_rw : hub_rw, *r = core ? core_r : hub_r;
     const unsigned nrw = core ? sizeof core_rw / 2 : sizeof hub_rw / 2, nr = core ? sizeof core_r / 2 : sizeof hub_r / 2;
     for (unsigned i = 0; i < nrw; ++i)

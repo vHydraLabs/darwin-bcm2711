@@ -23,3 +23,8 @@ for mode in polling interrupts no-clock wrong-chip; do
     ./test_kext $mode > kext-$mode.log 2>&1 || { tail -30 kext-$mode.log; echo "test_kext $mode failed"; exit 1; }
     tail -1 kext-$mode.log
 done
+# the test for a Raspberry Pi 4 without an operating system
+clang -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter $san -c "$here/test_boot.c" -I"$here/../model" -o test_boot.o
+clang -std=gnu11 -O1 -g -Wall -Wextra $san -c "$here/../boot/v3dtest.c" -o v3dtest.o
+clang $san test_boot.o v3dtest.o model.o -o test_boot "$out/lib/libmfv3d.a" "$out/lib/libmalum_mesa.a" $libs
+./test_boot "$here/../boot/scene.bin"
