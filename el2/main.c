@@ -14,6 +14,15 @@ void lock(void) {
     while (__atomic_load_n(&serving, __ATOMIC_ACQUIRE) != t) __asm__ volatile("yield");
 }
 void unlock(void) { __atomic_store_n(&serving, serving + 1, __ATOMIC_RELEASE); }
+/* The USB stick and the virtual disk in front of it: one core at a time (a core may take it again while it holds it). */
+static volatile u32 io_owner, io_depth;
+void io_lock(void) {
+    u32 me = cpuid() + 1;
+    if (__atomic_load_n(&io_owner, __ATOMIC_ACQUIRE) == me) { io_depth++; return; }
+    u32 free_ = 0; while (!__atomic_compare_exchange_n(&io_owner, &free_, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { free_ = 0; __asm__ volatile("yield"); }
+    io_depth = 1;
+}
+void io_unlock(void) { if (--io_depth == 0) __atomic_store_n(&io_owner, 0, __ATOMIC_RELEASE); }
 
 static void dump(Frame *f, const char *why) {
     if (f->spsr & 15) con_show(1);
@@ -69,7 +78,7 @@ static u64 mmio(Frame *f, u64 ipa, int wr, u32 bytes, u64 v) {
         MMIO(ipa & ~3ULL) = v; if (ipa == UART) { con_putc(v); board_watch(v); }
         return v;
     }
-    if (ipa >= ECAM_PA && ipa < ECAM_PA + 0x20000000 && vdisk_mmio(ipa, wr, bytes, &v)) return v;
+    if (ipa >= ECAM_PA && ipa < ECAM_PA + 0x20000000) { io_lock(); int ok = vdisk_mmio(ipa, wr, bytes, &v); io_unlock(); if (ok) return v; }
     if (!gic_mmio(ipa, wr, &v)) { v = 0; if (warned++ < 40) { LOG("[mon] unmapped"); logkv(wr ? "write" : "read", ipa); logkv("pc", f->elr); LOG("\n"); } }
     return v;
 }

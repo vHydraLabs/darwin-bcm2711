@@ -13,7 +13,7 @@ static inline u32 cpuid(void) { return (u32)RD(mpidr_el1) & 3; }
 void putch(char c); void puts_(const char *s); void hex(u64 v); void logkv(const char *k, u64 v);
 #define LOG(s) puts_(s)
 extern volatile u32 probing;
-void lock(void); void unlock(void);
+void lock(void); void unlock(void); void io_lock(void); void io_unlock(void);
 /* board.c */
 extern u64 fb_base, fb_size, build_epoch; extern u32 fb_w, fb_h, fb_pitch; void board_early(void); void con_show(int on); void con_start(void); void con_putc(u8 c); int board_unpack(void); int board_xhci_firmware(void);
 int usb_save(const u8 *log, u32 len);

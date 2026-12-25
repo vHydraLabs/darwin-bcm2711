@@ -10,7 +10,7 @@
 static struct { u16 q[QLEN]; u32 head, tail, active, fiq, fiq_active, pmr, grp0, grp1, ctlr; } vc[4];
 
 static u32 v_on, v_pend, v_act;                                             /* interrupts 256..287: only for our own devices */
-static u32 kept;
+static u32 kept, sgi_sent[4], sgi_got[4], wakes[4];
 #define VIRT 256u
 static void update(u32 c) {
     if (c == 0) for (u32 r = v_pend & v_on & ~v_act; r; r &= r - 1) { u32 b = __builtin_ctz(r); v_pend &= ~(1u << b); v_act |= 1u << b; vc[0].q[vc[0].tail++ % QLEN] = VIRT + b; }
@@ -30,7 +30,7 @@ void gic_init_cpu(u32 c) {
     }
     MMIO(GICD + 0x80) = ~0u;
     for (u32 i = 0; i < 32; i += 4) MMIO(GICD + 0x400 + i) = 0xa0a0a0a0;
-    MMIO(GICD + 0x180) = 0xffff0000; MMIO(GICD + 0x100) = 0xffff | (c ? 0 : 1u << HEART);
+    MMIO(GICD + 0x180) = 0xffff0000 & ~(1u << TIMER); MMIO(GICD + 0x100) = 0xffff | 1u << TIMER | (c ? 0 : 1u << HEART);   /* the timer: each core's own */
     MMIO(GICC + 4) = 0xff; MMIO(GICC + 8) = 0;
     MMIO(GICC) = 7 | 3 << 9;           /* both groups (the view decides which exist), AckCtl, split EOI/deactivate */
     vc[c].head = vc[c].tail = vc[c].active = vc[c].fiq = vc[c].fiq_active = 0;
@@ -45,10 +45,10 @@ void gic_irq(Frame *f) {
         MMIO(GICC + 0x10) = iar;
         if (id == HEART) { WR(cnthp_tval_el2, RD(cntfrq_el0)); ISB(); MMIO(GICC + 0x1000) = iar; beat = 1; }
         else if (id == TIMER) vc[c].fiq = 1;
-        else { vc[c].q[vc[c].tail % QLEN] = iar; vc[c].tail++; }
+        else { if (id < 16) sgi_got[c]++; vc[c].q[vc[c].tail % QLEN] = iar; vc[c].tail++; }
     }
     update(c);
-    if (beat) { if (c == 0) vdisk_tick(); board_tick(f); }
+    if (beat) { if (c == 0) { io_lock(); vdisk_tick(); io_unlock(); } board_tick(f); }
 }
 int gic_sysreg(u32 k, int read, u64 *v) {
     u32 c = cpuid();
@@ -62,7 +62,7 @@ int gic_sysreg(u32 k, int read, u64 *v) {
     case SR(3, 0, 12, 12, 1): if (vc[c].active) { u32 id = vc[c].active & 0x3ff; if (id - VIRT < 32) v_act &= ~(1u << (id - VIRT)); else MMIO(GICC + 0x1000) = vc[c].active & 0x1fff; vc[c].active = 0; } break;
     case SR(3, 0, 12, 11, 5): {
         u32 id = *v >> 24 & 15, targets = *v >> 40 & 1 ? 1 << 24 : (u32)(*v & 15) << 16;
-        __asm__ volatile("dsb sy"); MMIO(GICD + 0xf00) = targets | 1 << 15 | id; break;
+        sgi_sent[c]++; __asm__ volatile("dsb sy"); MMIO(GICD + 0xf00) = targets | 1 << 15 | id; break;
     }
     case SR(3, 0, 4, 6, 0): if (read) *v = vc[c].pmr; else vc[c].pmr = *v; break;
     case SR(3, 0, 12, 12, 4): if (read) *v = vc[c].ctlr | 4 << 8; else vc[c].ctlr = *v & 3; break;
@@ -127,4 +127,5 @@ int gic_mmio(u64 ipa, int write, u64 *v) {
     }
     return 0;
 }
-void gic_debug(void) { logkv("kept", kept); logkv("v_on", v_on); logkv("v_pend", v_pend); logkv("v_act", v_act); logkv("active", vc[0].active); logkv("queued", vc[0].tail - vc[0].head); logkv("pmr", vc[0].pmr); logkv("grp1", vc[0].grp1); logkv("fiq", vc[0].fiq | vc[0].fiq_active << 1); }
+void gic_debug(void) {
+    LOG("\n[mon] ipi"); for (int i = 0; i < 4; i++) { logkv("sent", sgi_sent[i]); logkv("got", sgi_got[i]); logkv("q", vc[i].tail - vc[i].head); logkv("act", vc[i].active); } LOG("\n"); logkv("kept", kept); logkv("v_on", v_on); logkv("v_pend", v_pend); logkv("v_act", v_act); logkv("active", vc[0].active); logkv("queued", vc[0].tail - vc[0].head); logkv("pmr", vc[0].pmr); logkv("grp1", vc[0].grp1); logkv("fiq", vc[0].fiq | vc[0].fiq_active << 1); }

@@ -257,7 +257,8 @@ static void pager(u64 hz) {
 static u32 saved, tries;
 static void save(int final) {
     u64 q = quiet_since; int s = quiet_said; LOG("\n[mon] saving the log to LOG.TXT\n");
-    if (usb_save((u8 *)LOG_PA, loglen)) { tries = 0; LOG(final ? "[mon] LOG SAVED. You can unplug the Pi and copy LOG.TXT from the USB stick.\n" : "[mon] log saved so far; macOS goes on, do not unplug yet\n"); saved = loglen; }
+    io_lock(); int ok = usb_save((u8 *)LOG_PA, loglen); io_unlock();
+    if (ok) { tries = 0; LOG(final ? "[mon] LOG SAVED. You can unplug the Pi and copy LOG.TXT from the USB stick.\n" : "[mon] log saved so far; macOS goes on, do not unplug yet\n"); saved = loglen; }
     else { tries++; saved = 0; }
     quiet_since = q; quiet_said = s;
 }

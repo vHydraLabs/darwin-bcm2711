@@ -16,10 +16,11 @@
 #define D_NG (1ULL << 11)
 
 typedef struct { u64 ttbr, root; u32 tg16, used, priv; u64 stamp; } Space;
-static Space spaces[NSPACES], kspace;
+static Space spaces[NSPACES], kspace, bspace;   /* bspace: the kernel tables a starting core uses before it joins the others */
+#define KERNEL(s) ((s) == &kspace || (s) == &bspace)
 static u64 g_ttbr1, stamp, pool_next = SHADOW_PA, free_list, tables_used;
 static u64 poison[2][4]; /* [user][level 1..3 table] */
-static struct { u64 sctlr, ttbr0, tcr; Space *sp; } cpus[4];
+static struct { u64 sctlr, ttbr0, tcr, ttbr1; Space *sp, *k; } cpus[4];
 
 static u64 *P(u64 pa) { return (u64 *)pa; }
 static u64 leaf_poison(int user) { return POISON_PA | 3 | D_AF | 3 << 8 | (user ? 1 << 6 | D_NG : 0); }
@@ -51,7 +52,7 @@ static void drop_space(Space *s) { /* caller invalidates the TLB before the page
     }
 }
 static void flush_everything(void) {
-    drop_space(&kspace);
+    drop_space(&kspace); drop_space(&bspace);
     for (int i = 0; i < NSPACES; i++) if (spaces[i].used) drop_space(&spaces[i]);
     tlbi_all();
 }
@@ -119,10 +120,10 @@ static int stub_va(u64 va, Walk *w) {
 }
 
 static void lookup(Space *s, u64 va, Walk *w) {
-    if (s == &kspace && stub_va(va, w)) return;
+    if (KERNEL(s) && stub_va(va, w)) return;
     walk(s == &kspace ? g_ttbr1 : s->ttbr, s->tg16, va, w);
 }
-static Space *space_for(u64 va) { return va >> 55 & 1 ? &kspace : cpus[cpuid()].sp; }
+static Space *space_for(u64 va) { return va >> 55 & 1 ? (cpus[cpuid()].k ? cpus[cpuid()].k : &kspace) : cpus[cpuid()].sp; }
 
 static u64 *shadow_slot(Space *s, u64 va, int leaf_level, int create) {
     int user = !s->priv; u64 t = s->root;
@@ -165,7 +166,7 @@ static void install(Space *s, u64 va, Walk *w) {
             }
         } else if (shadow_slot(s, va, 3, 1)) {
             /* Copy every valid neighbour in this 2 MiB: a TLB may load entries ahead of use. */
-            u64 *t = (u64 *)((u64)shadow_slot(s, va, 3, 0) & ~0xfffULL), base = va & ~0x1fffffULL, hi = s == &kspace ? ~VA47 : 0; int code = 0;
+            u64 *t = (u64 *)((u64)shadow_slot(s, va, 3, 0) & ~0xfffULL), base = va & ~0x1fffffULL, hi = KERNEL(s) ? ~VA47 : 0; int code = 0;
             for (u64 o = 0; o < 0x200000;) {
                 Walk n; lookup(s, hi | base | o, &n);
                 u64 step = s->tg16 ? 0x4000 : 0x1000;
@@ -249,7 +250,7 @@ static void tlbi_dirty(void) {
     ndirty = 0;
 }
 static void clear_va(Space *s, u64 va, u64 len) {
-    u64 hi = s == &kspace ? 0xffffULL << 48 | 1ULL << 47 : 0; va &= VA47; int user = !s->priv;
+    u64 hi = KERNEL(s) ? 0xffffULL << 48 | 1ULL << 47 : 0; va &= VA47; int user = !s->priv;
     for (u64 end = va + len; va < end;) {
         u64 *e = shadow_slot(s, va, 3, 0);
         if (e && (*e & 3) == 1) { *e = poison_entry(user, 2); mark(hi | va); }     /* 2 MiB block */
@@ -258,7 +259,7 @@ static void clear_va(Space *s, u64 va, u64 len) {
     }
 }
 static void clear_spaces(u64 va, u64 len, int any_asid, u32 asid) {
-    if (va >> 55 & 1) { if (len > 1ULL << 31) drop_space(&kspace); else clear_va(&kspace, va, len); return; }
+    if (va >> 55 & 1) { if (len > 1ULL << 31) { drop_space(&kspace); drop_space(&bspace); } else { clear_va(&kspace, va, len); clear_va(&bspace, va, len); } return; }
     for (int i = 0; i < NSPACES; i++)
         if (spaces[i].used && (any_asid || spaces[i].ttbr >> 48 == asid)) {
             if (len > 1ULL << 31) drop_space(&spaces[i]); else clear_va(&spaces[i], va, len);
@@ -295,7 +296,7 @@ static void load_ttbr0(u32 c, int boot) {
 }
 u64 mmu_sysreg_read(u32 r) {
     u32 c = cpuid();
-    return r == R_SCTLR ? cpus[c].sctlr : r == R_TTBR0 ? cpus[c].ttbr0 : r == R_TTBR1 ? g_ttbr1 : cpus[c].tcr;
+    return r == R_SCTLR ? cpus[c].sctlr : r == R_TTBR0 ? cpus[c].ttbr0 : r == R_TTBR1 ? cpus[c].ttbr1 : cpus[c].tcr;
 }
 void mmu_sysreg_write(u32 r, u64 v) {
     u32 c = cpuid();
@@ -309,9 +310,14 @@ void mmu_sysreg_write(u32 r, u64 v) {
         WR(sctlr_el1, (v & SCTLR_OK) | SCTLR_RES1);
     } else if (r == R_TTBR0) { cpus[c].ttbr0 = v; if (cpus[c].sctlr & 1) load_ttbr0(c, 0); }
     else if (r == R_TTBR1) {
-        lock();
-        if (v != g_ttbr1) { g_ttbr1 = v; drop_space(&kspace); tlbi_all(); }
-        unlock(); WR(ttbr1_el1, kspace.root);
+        /* Core 0 owns the kernel's tables. A core that starts runs a while on the boot tables: give it a space of its own
+           then, instead of throwing away everybody's. */
+        lock(); cpus[c].ttbr1 = v;
+        if (c == 0 || !g_ttbr1) { if (v != g_ttbr1) { g_ttbr1 = v; drop_space(&kspace); tlbi_all(); } cpus[c].k = &kspace; }
+        else if (v == g_ttbr1) cpus[c].k = &kspace;
+        else { if (bspace.ttbr != v) { bspace.ttbr = v; drop_space(&bspace); tlbi_all(); } cpus[c].k = &bspace; }
+        Space *k = cpus[c].k; unlock();
+        WR(ttbr1_el1, k->root); ISB(); __asm__ volatile("tlbi vmalle1\ndsb nsh\nisb");
     } else {
         u64 old = cpus[c].tcr; cpus[c].tcr = v;
         /* T0SZ=T1SZ=17, 4 KiB granules, 44-bit output; keep cacheability, shareability, TBI, A1, EPD */
@@ -352,8 +358,9 @@ void mmu_init_cpu(u32 c) {
     if (c == 0) {
         for (int u = 0; u < 2; u++) for (int l = 3; l > 0; l--) { poison[u][l] = raw_page(); fill(poison[u][l], poison_entry(u, l)); }
         kspace.priv = 1; kspace.tg16 = 1; kspace.root = raw_page(); fill(kspace.root, poison_entry(0, 0));
+        bspace.priv = 1; bspace.tg16 = 1; bspace.root = raw_page(); fill(bspace.root, poison_entry(0, 0));
     }
-    cpus[c].sctlr = SCTLR_RES1; cpus[c].sp = 0; WR(sctlr_el1, SCTLR_RES1); WR(ttbr1_el1, kspace.root);
+    cpus[c].sctlr = SCTLR_RES1; cpus[c].sp = 0; cpus[c].k = &kspace; WR(sctlr_el1, SCTLR_RES1); WR(ttbr1_el1, kspace.root);
     /* VM | FMO IMO | DC (guest MMU off) | TIDCP | TTLB | TVM | RW | TSC */
     WR(hcr_el2, 1ULL | 3 << 3 | 1 << 12 | 1 << 19 | 1 << 20 | 1 << 25 | 1 << 26 | 1ULL << 31); ISB();
 }
