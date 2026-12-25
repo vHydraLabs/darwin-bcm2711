@@ -77,8 +77,11 @@ SETTINGS = {
 WALLPAPER = "file:///System/Library/PrivateFrameworks/SystemDesktopAppearance.framework/Resources/DefaultBackground.jpg"
 def wallpaper():
     choice = {"Configuration": plistlib.dumps({"type": "imageFile", "url": {"relative": WALLPAPER}}, fmt=plistlib.FMT_BINARY), "Files": [], "Provider": "com.apple.wallpaper.choice.image"}
-    now = datetime.datetime(2025, 8, 16); entry = {"Content": {"Choices": [choice], "EncodedOptionValues": "$null", "Shuffle": "$null"}, "LastSet": now, "LastUse": now}
-    every = {"Desktop": entry, "Idle": entry, "Linked": entry, "Type": "individual"}; return {"AllSpacesAndDisplays": every, "Displays": {}, "Spaces": {}, "SystemDefault": every}
+    # The Pi has no clock that keeps time: macOS can start at 1970. A choice set "in the future" was thrown away and the
+    # agent went back to the video, which it cannot play: the screen was the yellow error wallpaper. So the date is 1970,
+    # and the layout is the "linked" one that the agent writes itself in 15.
+    then = datetime.datetime(1970, 1, 1, 0, 0, 1); entry = {"Content": {"Choices": [choice], "EncodedOptionValues": "$null", "Shuffle": "$null"}, "LastSet": then, "LastUse": then}
+    every = {"Linked": entry, "Type": "linked"}; return {"AllSpacesAndDisplays": every, "Displays": {}, "Spaces": {}, "SystemDefault": every}
 def label(s): return s[1:] if s[0] == "=" else "com.apple." + s
 def lists(level):
     r = [(DAEMONS_1 + (" " + DAEMONS_2 if level > 1 else "")).split(), (AGENTS_1 + (" " + AGENTS_2 if level > 1 else "")).split()]
