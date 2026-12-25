@@ -83,6 +83,9 @@ def device_tree(raw, a, mem_size, freq, rd, tc):
     dt.set(io + "/pcie", "ranges", struct.pack("<I", 0x02000000) + q(ECAM_PA + 0x10000000, ECAM_PA + 0x10000000 - IO_BASE, 0x10000000))
     dt.set(io + "/pl031-rtc", "reg", q(VGIC_PA + 0x1F0000 - IO_BASE, 0x1000))
     for n in ("aes", *(() if a.disk else ("pcie",)), "iosurface-mapper", "pl061-buttons", "pvpanic"): drop(f"{io}/{n}")
+    # A virtual Mac's host fills in /vram; left empty, IOSurfaceRoot waits for its "vram" region without end and WindowServer's first
+    # surface never comes back. Without the node, surfaces come from ordinary memory.
+    drop("/device-tree/vram")
     return dt.serialize()
 
 def write_bundle(files, out):
