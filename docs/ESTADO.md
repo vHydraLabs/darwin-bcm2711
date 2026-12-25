@@ -18,3 +18,9 @@
 - **GPU (`gpu/`):** hay un driver V3D probado contra un modelo, pero nunca corrió en hardware real. Para probarlo en la Pi, copiar `gpu/boot/gpu-test.img` al pendrive con el nombre `malum.img`.
 
 Los archivos de Apple (kernelcache, sistema, caché dyld) nunca se suben a este repositorio: se generan en la máquina de cada uno con `build.sh`.
+
+## 25/12: escritorio
+
+En QEMU (Cortex-A76, 4 núcleos, disco ya usado una vez) el inicio de sesión automático del usuario `pi` llega al
+escritorio: Finder, barra de menú y Dock, unos 25 minutos después de encender. El fondo sale amarillo liso (falta
+ver por qué). WindowServer ya no se cae: nunca "aplana" ventanas con Metal (dos parches de SkyLight en el monitor).
