@@ -276,6 +276,10 @@ void board_tick(Frame *f) {
         if (said++ < 20) { LOG("\n[mon] quiet for 25 s"); logkv("pc", f->elr); logkv("lr", f->x[30]); logkv("spsr", f->spsr); logkv("sp", RD(sp_el1)); logkv("tpidr", RD(tpidr_el1)); { extern u64 emul_count[4]; LOG("\n[mon] emulated"); logkv("user-atomics", emul_count[0]); logkv("user-crypto", emul_count[1]); logkv("kernel-atomics", emul_count[2]); logkv("kernel-crypto", emul_count[3]); extern u64 tramp_stats[3]; logkv("trampolines", tramp_stats[0]); logkv("pages", tramp_stats[1]); logkv("no-room", tramp_stats[2]); extern void emul_hot_report(void); emul_hot_report(); } vdisk_debug(); LOG("\n"); }
         quiet_said = 1; return;
     }
+    /* Every 2 minutes: how much still traps, and where (the log on the stick says what to speed up next). */
+    { static u64 rep; u64 t = RD(cntpct_el0); if (!rep) rep = t;
+      if (t - rep > 120 * hz) { rep = t; extern u64 emul_count[4]; extern void emul_hot_report(void);
+        LOG("\n[mon] traps"); logkv("user-atomics", emul_count[0]); logkv("user-crypto", emul_count[1]); emul_hot_report(); LOG("\n"); } }
     /* macOS prints and never goes quiet, or it just did: keep the file on the stick current. */
     static u64 last; u64 now = RD(cntpct_el0); if (!last) last = now;
     if (tries < 3 && loglen > saved + 64 && (idle > 12 * hz || now - last > 60 * hz)) { save(quiet_said); last = RD(cntpct_el0); }
