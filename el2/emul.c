@@ -112,8 +112,16 @@ static const struct { u32 at, n; u32 from[4], to[4]; const char *what; u32 ret; 
     /* The same for TCCAccessPreflightWithAuditToken, which WindowServer asks before it lets a client watch events. */
     {0x9e4, 2, {0xaa1403e1, 0x97ffe19f}, {0xaa1403e1, 0xd503201f}, 0, 0, 0, 0},
     {0x9f4, 2, {0xf94033e8, 0xb9401913}, {0xf94033e8, 0x52800013}, "TCC: audit-token preflight answers granted without tccd", 0, 0, 0},
+    /* corecrypto's AccelerateCrypto_SHA256_compress uses the SHA256 instructions, each one a trap here (code signing hashes
+       every page it checks). It now jumps to AccelerateCrypto_SHA256_compress_arm64neon, the same work in plain NEON. */
+    {0x880, 2, {0xd503245f, 0xb0000123}, {0xd503245f, 0x14009aff}, "corecrypto: SHA256 in NEON instead of the SHA instructions", 0, 0, 0},
+    /* AppKit's -[NSApplication _initializeSafeAperture] asks LaunchServices whether the app wants the notch compatibility
+       mode. At first boot lsd is busy building its database for many minutes, and loginwindow waits there before its
+       first window. There is no notch: it returns at once. */
+    {0xa4c, 3, {0xd503237f, 0xa9bd57f6, 0xa9014ff4}, {0xd65f03c0, 0xa9bd57f6, 0xa9014ff4}, "AppKit: no notch compatibility check", 0, 0, 0},
 };
-static void user_patches(volatile u32 *p, u32 pc, u64 *x0) {
+static int user_patches(volatile u32 *p, u32 pc, u64 *x0) {
+    int done = 0;
     for (u32 i = 0; i < sizeof upatch / sizeof *upatch; i++) {
         volatile u32 *q = p + upatch[i].at / 4; u32 j = 0;
         while (j < upatch[i].n && q[j] == upatch[i].from[j]) j++;
@@ -121,13 +129,23 @@ static void user_patches(volatile u32 *p, u32 pc, u64 *x0) {
         for (j = 0; j < upatch[i].n; j++) q[j] = upatch[i].to[j];
         if (upatch[i].ret && pc == upatch[i].ret && *x0 == upatch[i].x0) *x0 = upatch[i].new_x0;
         if (upatch[i].what) { puts_("[mon] "); puts_(upatch[i].what); puts_("\n"); }
+        done++;
     }
+    return done;
 }
 static int rewrite_page(u64 pc, Frame *f) {
     u32 fsc; u64 pa = guest_va(pc & ~0xfffULL, 0, 0, &fsc); if (!pa) return 0;
     volatile u32 *p = (volatile u32 *)pa;
     for (int i = 0; i < 1024; i++) { u32 r = one_to_one(p[i]); if (r) p[i] = r; }
     user_patches(p, pc & 0xfff, &f->x[0]);
+    for (u64 a = pa; a < pa + 4096; a += 64) __asm__ volatile("dc cvau, %0" ::"r"(a));
+    __asm__ volatile("dsb ish\nic ialluis\ndsb ish\nisb"); return 1;
+}
+
+/* A page whose code only traps for crypto is never rewritten: its patches are put in when it traps, the first time. */
+static int patch_page(u64 pc, Frame *f) {
+    u32 fsc; u64 pa = guest_va(pc & ~0xfffULL, 0, 0, &fsc); if (!pa) return 0;
+    if (!user_patches((volatile u32 *)pa, pc & 0xfff, &f->x[0])) return 0;
     for (u64 a = pa; a < pa + 4096; a += 64) __asm__ volatile("dc cvau, %0" ::"r"(a));
     __asm__ volatile("dsb ish\nic ialluis\ndsb ish\nisb"); return 1;
 }
@@ -257,7 +275,7 @@ int emulate(Frame *f, u32 w, int el0, u64 pc, u64 spsr) {
     if (top == 0xd5) r = sysreg(f, w, el0);
     else if ((w & 0x3b000000) == 0x38000000 || (w & 0x3f000000) == 0x08000000 || (w & 0x3f000000) == 0x19000000) { r = atomics(f, w, el0, pc, spsr); emul_count[el0 ? 0 : 2]++; }
     else if ((top & 0x7f) == 0x1e && (w >> 22 & 3) == 3) r = fp16(f, w);
-    else if (top == 0x4e || top == 0x5e || top == 0xce || top == 0x0e || top == 0x2e || top == 0x6e) { r = crypto(w); emul_count[el0 ? 1 : 3]++; }
+    else if (top == 0x4e || top == 0x5e || top == 0xce || top == 0x0e || top == 0x2e || top == 0x6e) { if (el0 && (top == 0x5e || top == 0xce)) patch_page(pc, f); r = crypto(w); emul_count[el0 ? 1 : 3]++; }
     if (r == 1 && el0) WR(elr_el1, pc + 4);
     return r;
 }
