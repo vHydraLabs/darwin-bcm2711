@@ -14,7 +14,8 @@
 - **Próximos pasos:**
   - Lograr el inicio de sesión automático con la cuenta `pi`. loginwindow lo intenta solo en su primer arranque, y WindowServer se cae una vez durante el arranque.
   - Que las atómicas no pasen por el monitor en el A72. En la Pi real, cada una cuesta mucho menos que en QEMU, así que puede que alcance tal como está.
-  - Armar el pendrive con macOS completo para la Pi real.
+  - Probar en la Pi real el pendrive con macOS completo. Ya se puede armar en un Mac con `bash build.sh --completo`
+    (ver `docs/GUIA.md`); el camino del Mac todavía no se probó en un Mac de verdad.
 - **GPU (`gpu/`):** hay un driver V3D probado contra un modelo, pero nunca corrió en hardware real. Para probarlo en la Pi, copiar `gpu/boot/gpu-test.img` al pendrive con el nombre `malum.img`.
 
 Los archivos de Apple (kernelcache, sistema, caché dyld) nunca se suben a este repositorio: se generan en la máquina de cada uno con `build.sh`.

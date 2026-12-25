@@ -64,6 +64,19 @@ bash build.sh
 Then write `build/malum-pi4-sd.img` to a USB stick or SD card with Raspberry Pi Imager ("Use custom"). **This erases the drive.**
 Do not share the image: it contains Apple's files. The detailed guide, in Spanish, is [docs/GUIA.md](docs/GUIA.md).
 
+### Full system on a USB stick (Mac only)
+
+```bash
+bash build.sh --completo            # asks which stick, then writes it (32 GB or more; it is erased)
+bash build.sh --completo --imagen   # or: build/malum-pi4-completo.img (29 GB) for Raspberry Pi Imager
+```
+
+It downloads and decrypts the macOS 15.6.1 System and SystemOS cryptex images (about 15 GB, with Apple's own `aea`;
+the key is unwrapped by `tools/aeakey.py`), builds the disk macOS boots from with the Mac's `hdiutil`, `diskutil` and
+`ditto` (`tools/disk.py`), and writes the boot partition and that disk to the stick (`tools/stick.py`). It takes 30 to 90
+minutes and about 40 GB of free space (60 GB with `--imagen`); it asks for the Mac's password. This is the disk that reached
+the login screen in QEMU; it has not booted on a real Pi yet. User `pi`, password `raspberry`.
+
 ---
 
 ## Roadmap
@@ -97,6 +110,6 @@ This project is licensed under the [MIT License](LICENSE).
 
 ### Credits
 
-- [ProjectMalum](https://github.com/Cam396/ProjectMalum) (Cam396, MIT, [LICENSE.malum](LICENSE.malum)): `xlate/appledt.py`, `xlate/nvram.py`, `xlate/fat32.py` and many of the ideas.
+- [ProjectMalum](https://github.com/Cam396/ProjectMalum) (Cam396, MIT, [LICENSE.malum](LICENSE.malum)): `xlate/appledt.py`, `xlate/nvram.py`, `xlate/fat32.py`, `tools/macos_account.py` and many of the ideas.
 - font8x8 by Daniel Hepper (public domain): `el2/font.h`.
 - Simple Icons (CC0): the outline in `tools/logo.py`.
