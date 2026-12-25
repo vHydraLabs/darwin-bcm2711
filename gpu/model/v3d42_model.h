@@ -32,6 +32,9 @@ struct v3d42_model {
     unsigned out_of_tiles; /* this many times the next binning job asks for memory */
     bool waiting_for_tiles;
 
+    bool late; /* jobs do not seem finished before v3d42_model_finish */
+    uint32_t late_core, late_hub;
+
     unsigned errors;      /* things no driver may do; each is printed */
     unsigned resets, renders, binnings, transfers, dispatches, faults;
     uint32_t last_dispatch[7];
@@ -44,6 +47,7 @@ uint32_t v3d42_model_read(struct v3d42_model *m, uint64_t address);
 void v3d42_model_write(struct v3d42_model *m, uint64_t address, uint32_t value);
 /* the interrupt line */
 bool v3d42_model_irq(const struct v3d42_model *m);
+void v3d42_model_finish(struct v3d42_model *m);
 /* clean and invalidate the CPU's lines of [address, address + bytes) */
 void v3d42_model_clean(struct v3d42_model *m, uint64_t address, uint64_t bytes);
 

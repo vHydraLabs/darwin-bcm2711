@@ -1,3 +1,660 @@
+diff --git a/malum-kext/malum_v3d_service.cpp b/malum-kext/malum_v3d_service.cpp
+index e6a73dd..b90323d 100644
+--- a/malum-kext/malum_v3d_service.cpp
++++ b/malum-kext/malum_v3d_service.cpp
+@@ -568,6 +568,7 @@ void describe_gpu(IOService *svc, const v3d::DeviceInfo &gpu) noexcept {
+     const char *model = "Broadcom VideoCore VII";
+     if (gpu.ver == 71u && gpu.iprev == 7u) model = "Broadcom VideoCore VII (V3D 7.1.7)";
+     if (gpu.ver == 71u && gpu.iprev == 10u) model = "Broadcom VideoCore VII (V3D 7.1.10)";
++    if (gpu.ver == 42u) model = "Broadcom VideoCore VI (V3D 4.2)";
+     kpi_IORegistryEntry_setPropStr(svc, "model", model);
+     kpi_IORegistryEntry_setPropU64(svc, "IOAccelRevision", 2ULL, 32u);
+     kpi_IORegistryEntry_setPropU64(svc, "IOAcceleratorTypes", 1ULL, 32u);
+diff --git a/malum-kext/v3d71_hw.cpp b/malum-kext/v3d71_hw.cpp
+index 10e1fe5..375d5b6 100644
+--- a/malum-kext/v3d71_hw.cpp
++++ b/malum-kext/v3d71_hw.cpp
+@@ -1,4 +1,4 @@
+-/* Broadcom VideoCore VII (V3D 7.1.7) hardware driver implementation. */
++/* Broadcom VideoCore VII (V3D 7.1.7) hardware driver implementation, and VideoCore VI (V3D 4.2): v3d_soc.hpp. */
+ 
+ #include "v3d71_hw.hpp"
+ #include "malum_v3d_service.hpp"
+@@ -7,6 +7,7 @@
+ #include "v3d_conversion.hpp"
+ #include "v3d_address_index.hpp"
+ #include "v3d_recovery.hpp"
++#include "v3d_soc.hpp"
+ #include "v3d_failure.hpp"
+ #include "v3d_mmu_fault.hpp"
+ #include "v3d_cl_walk.hpp"
+@@ -19,23 +20,9 @@ namespace malum::v3d {
+ 
+ namespace {
+ 
+-/* Verified BCM2712 V3D 7.1.7 physical hardware map */
+-inline constexpr uint64_t kPmBasePhys     = 0x107d200000ULL;
+-inline constexpr uint64_t kV3dHubPhys     = 0x1002000000ULL;
+-inline constexpr uint64_t kV3dCore0Phys   = 0x1002008000ULL;
+-inline constexpr uint64_t kV3dSmsPhys     = 0x1002030800ULL;
+-
+-/* Low-RAM V3D MMU arenas (below 0x08000000 initramfs and 0x40000000 XNU RAM) */
+-inline constexpr uint64_t kV3dScratchPhys = 0x06001000ULL;  /* 4 KiB illegal-addr scratch */
+-inline constexpr uint64_t kV3dPtPhys      = 0x06400000ULL;  /* 4 MiB flat 1-level PT */
+ inline constexpr uint32_t kV3dPtBytes     = 4u * 1024u * 1024u;
+ inline constexpr uint32_t kV3dPtEntries   = kV3dPtBytes / 4u;  /* 1M x 4 KiB = 4 GiB VA */
+ 
+-/* PM_GRAFX_2712 */
+-inline constexpr uint32_t kPmPassword  = 0x5a000000u;
+-inline constexpr uint32_t kPmGrafx2712 = 0x304u;
+-inline constexpr uint32_t kPmV3dRstn   = (1u << 6);
+-
+ /* V3D 7.1 HUB registers */
+ inline constexpr uint32_t kHubIdent0    = 0x00008u;
+ inline constexpr uint32_t kHubIdent1    = 0x0000cu;
+@@ -52,31 +39,10 @@ inline constexpr uint32_t kHubIntMmuWrv = (1u << 5);
+ inline constexpr uint32_t kHubIntMmuErr = kHubIntMmuWrv | kHubIntMmuPti | kHubIntMmuCap;
+ inline constexpr uint32_t kHubIrqMask = kHubIntTfuC | kHubIntMmuErr;
+ 
+-/* BCM2712 V3D 7.1 GIC-400 SPIs (bcm2712-rpi-5-b.dtb + Linux drivers/gpu/drm/v3d/v3d_irq.c):
+- *   source 0: HUB   (TFU + MMU) = GIC_SPI 250 -> GIC INTID 282
+- *   source 1: CORE0 (CL + CSD)  = GIC_SPI 249 -> GIC INTID 281 */
+-inline constexpr uint32_t kV3dHubIntId = 282u;
+-inline constexpr uint32_t kV3dCore0IntId = 281u;
+ inline constexpr uint32_t kDefaultIrqFastSpinUs = 200u;
+ inline constexpr uint32_t kDefaultQueueSpinUs = 60u;
+ inline constexpr uint32_t kDefaultWaitSpinUs = 50u;
+ 
+-/* V3D 7.1 TFU registers (HUB offsets) */
+-inline constexpr uint32_t kTfuCs      = 0x00700u;
+-inline constexpr uint32_t kTfuIcfg    = 0x00708u;
+-inline constexpr uint32_t kTfuIia     = 0x0070cu;
+-inline constexpr uint32_t kTfuIca     = 0x00710u;
+-inline constexpr uint32_t kTfuIis     = 0x00714u;
+-inline constexpr uint32_t kTfuIua     = 0x00718u;
+-inline constexpr uint32_t kTfuIoc     = 0x0071cu;
+-inline constexpr uint32_t kTfuIoa     = 0x00720u;
+-inline constexpr uint32_t kTfuIos     = 0x00724u;
+-inline constexpr uint32_t kTfuCoef0   = 0x00728u;
+-inline constexpr uint32_t kTfuCoef1   = 0x0072cu;
+-inline constexpr uint32_t kTfuCoef2   = 0x00730u;
+-inline constexpr uint32_t kTfuCoef3   = 0x00734u;
+-inline constexpr uint32_t kTfuIcfgIoc = (1u << 0);
+-
+ /* V3D 7.1 MMU registers (HUB offsets) */
+ inline constexpr uint32_t kMmucControl       = 0x01000u;
+ inline constexpr uint32_t kMmucEnable        = (1u << 0);
+@@ -114,8 +80,7 @@ inline constexpr uint32_t kCtlIntMskClr = 0x00064u;
+ inline constexpr uint32_t kIntFrDone    = (1u << 0);
+ inline constexpr uint32_t kIntFlDone    = (1u << 1);
+ inline constexpr uint32_t kIntOutOMem   = (1u << 2);
+-inline constexpr uint32_t kIntCsdDoneV7 = (1u << 6);
+-inline constexpr uint32_t kCoreIrqMask = kIntFrDone | kIntFlDone | kIntOutOMem | kIntCsdDoneV7;
++inline constexpr uint32_t kCoreIrqMask = kIntFrDone | kIntFlDone | kIntOutOMem | kIntCsdDone;
+ 
+ /* V3D 7.1 CLE registers (CORE0 offsets) */
+ inline constexpr uint32_t kCleCt0Cs  = 0x00100u;
+@@ -137,11 +102,6 @@ inline constexpr uint32_t kPtbBpcs = 0x00304u;
+ inline constexpr uint32_t kPtbBpoa = 0x00308u;
+ inline constexpr uint32_t kPtbBpos = 0x0030cu;
+ 
+-/* V3D 7.1 CSD registers (CORE0 offsets) */
+-inline constexpr uint32_t kCsdStatus     = 0x00900u;
+-inline constexpr uint32_t kCsdQueuedCfg0 = 0x00930u;
+-inline constexpr uint32_t kCsdQueuedCfg7 = 0x0094cu;
+-
+ inline constexpr uint32_t kMaxBos = 8192u;
+ /* One hole per buffer at most (v3d_page_arena.hpp), so a release is always recorded. With 512,
+  * a desktop running the iOS Simulator filled the table; each release after that dropped its
+@@ -312,6 +272,8 @@ struct State {
+     uint32_t csd_self_test_pass, csd_gflops_x10;
+     IrqState irq;
+     SoftFaults soft; /* hw_lock */
++    void *copy_list; /* V3D 4.2: the control list of raster copies (hw_lock) */
++    uint32_t copy_list_va;
+     bool d4_opt_enabled;
+     bool pipe_enabled;
+     uint32_t qspin_us;
+@@ -482,6 +444,12 @@ void v3d_core_isr(OSObject *, void *, IOService *, int) noexcept {
+     }
+ }
+ 
++/* The Pi 4 has one line for both. */
++void v3d_shared_isr(OSObject *owner, void *arg, IOService *nub, int source) noexcept {
++    v3d_hub_isr(owner, arg, nub, source);
++    v3d_core_isr(owner, arg, nub, source);
++}
++
+ /* Keep V3D interrupt lines masked by default; wait_v3d_events unmasks them only if a job
+  * outlasts the bounded fast-spin window and needs to sleep. */
+ void apply_v3d_irq_masks() noexcept {
+@@ -665,7 +633,7 @@ bool absorb_page_fault(uint32_t core_mask, uint32_t c, uint32_t &h) noexcept {
+              "ctl=0x%08x (%llu absorbed in all, %llu logs held back)%s\n",
+              static_cast<unsigned long long>(fault_address(vio, g.va_width)),
+              fault_phase((core_mask & kIntFrDone) != 0u, (core_mask & kIntFlDone) != 0u,
+-                         (core_mask & kIntCsdDoneV7) != 0u),
++                         (core_mask & kIntCsdDone) != 0u),
+              static_cast<unsigned long long>(g.soft.seqno), g.soft.absorbed, ctl,
+              static_cast<unsigned long long>(__atomic_load_n(&g.soft.total, __ATOMIC_RELAXED)),
+              static_cast<unsigned long long>(held),
+@@ -732,8 +700,10 @@ void setup_irqs() noexcept {
+     g.core0.wr32(kCtlIntClr, 0xffffffffu);
+ 
+     auto *target = reinterpret_cast<OSObject *>(nub);
+-    const IOReturn rc_hub = kpi_IOService_registerInterrupt(nub, 0, target, v3d_hub_isr, nullptr);
+-    const IOReturn rc_core = (rc_hub == kIOReturnSuccess)
++    constexpr bool shared = kV3dHubIntId == kV3dCore0IntId;
++    const IOReturn rc_hub =
++        kpi_IOService_registerInterrupt(nub, 0, target, shared ? v3d_shared_isr : v3d_hub_isr, nullptr);
++    const IOReturn rc_core = (!shared && rc_hub == kIOReturnSuccess)
+                                  ? kpi_IOService_registerInterrupt(nub, 1, target, v3d_core_isr, nullptr)
+                                  : rc_hub;
+     if (rc_hub != kIOReturnSuccess || rc_core != kIOReturnSuccess) {
+@@ -744,23 +714,23 @@ void setup_irqs() noexcept {
+     }
+ 
+     const IOReturn en_hub = kpi_IOService_enableInterrupt(nub, 0);
+-    const IOReturn en_core = (en_hub == kIOReturnSuccess) ? kpi_IOService_enableInterrupt(nub, 1) : en_hub;
++    const IOReturn en_core = (!shared && en_hub == kIOReturnSuccess) ? kpi_IOService_enableInterrupt(nub, 1) : en_hub;
+     if (en_hub != kIOReturnSuccess || en_core != kIOReturnSuccess) {
+         klog("[malum:gpu] IRQ setup: enableInterrupt failed hub=0x%x core=0x%x (polling fallback)\n", en_hub,
+              en_core);
+         (void)kpi_IOService_disableInterrupt(nub, 0);
+-        (void)kpi_IOService_disableInterrupt(nub, 1);
++        if (!shared) (void)kpi_IOService_disableInterrupt(nub, 1);
+         kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+         return;
+     }
+ 
+     const int64_t rel_hub = el2_spi_relay_set(kV3dHubIntId, true);
+-    const int64_t rel_core = el2_spi_relay_set(kV3dCore0IntId, true);
++    const int64_t rel_core = shared ? rel_hub : el2_spi_relay_set(kV3dCore0IntId, true);
+     if (rel_hub != 0 || rel_core != 0) {
+         klog("[malum:gpu] IRQ setup: EL2 SPI relay unsupported (hub=%lld core=%lld) -> polling fallback\n",
+              static_cast<long long>(rel_hub), static_cast<long long>(rel_core));
+         (void)kpi_IOService_disableInterrupt(nub, 0);
+-        (void)kpi_IOService_disableInterrupt(nub, 1);
++        if (!shared) (void)kpi_IOService_disableInterrupt(nub, 1);
+         kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+         return;
+     }
+@@ -791,7 +761,7 @@ bool program_mmu_and_irqs() noexcept {
+ }
+ 
+ bool reset_after_fault_locked() noexcept {
+-    const bool ok = g.recovery.attempt([] { return transition(g.sms, Transition::Reset, udelay); },
++    const bool ok = g.recovery.attempt([] { return reset_core(g.pm, g.sms, udelay); },
+                                        program_mmu_and_irqs, now_usec);
+     klog("[malum:gpu] recovery %s\n", ok ? "complete" : "blocked");
+     return ok;
+@@ -1107,23 +1077,53 @@ bool destroy_bo_locked(uint32_t handle) noexcept {
+     return true;
+ }
+ 
++#if MALUM_V3D_VERSION < 71
++/* The raster copies that V3D 7.1 does with its TFU: a render list that loads and stores every tile. */
++bool submit_copy_locked(const TfuJobReq &req, uint64_t *elapsed_us) noexcept {
++    v3d42_picture copy{};
++    if (!g.copy_list || !raster_copy(req, g.tiles.address, copy)) return false;
++    const uint32_t rows = copy.height;
++    uint64_t dt = 0u;
++    /* Buffer copies are narrow and up to 16384 rows high, a frame has up to 4096. */
++    for (uint32_t row = 0u; row < rows; row += V3D42_MAX_SIDE) {
++        copy.height = rows - row < V3D42_MAX_SIDE ? rows - row : V3D42_MAX_SIDE;
++        const uint32_t end = v3d42_picture_list(g.copy_list, g.copy_list_va, &copy);
++        if (!end || !begin_job_locked()) return false;
++        cpu_cache_clean_inv(g.copy_list, V3D42_LIST_BYTES);
++        invalidate_gpu_caches();
++        clear_irq_state(kIntFrDone, kHubIntMmuErr);
++        const uint64_t t0 = now_usec();
++        g.core0.wr32(kCleCt1Qba, g.copy_list_va + V3D42_LIST_RENDER);
++        g.core0.wr32(kCleCt1Qea, end);
++        const uint64_t deadline = g.irq.enabled ? make_deadline_us(200000ULL) : 0ULL;
++        uint32_t csts = 0u, sts = 0u;
++        const bool done = wait_v3d_events(kIntFrDone, kHubIntMmuErr, deadline, 200000u, csts, sts);
++        dt += now_usec() - t0;
++        if (!done || (sts & kHubIntMmuErr) != 0u) {
++            klog("[malum:gpu] COPY FAIL done=%d sts=0x%08x vio=0x%08x ct1cs=0x%08x\n", done ? 1 : 0, sts,
++                 g.hub.rd32(kMmuVioAddr), g.core0.rd32(kCleCt1Cs));
++            (void)reset_after_fault_locked();
++            return false;
++        }
++        copy.source += copy.height * copy.source_pitch;
++        copy.target += copy.height * copy.target_pitch;
++    }
++    g.tfu_jobs++;
++    __atomic_add_fetch(&g.busy_tfu_us, dt, __ATOMIC_RELAXED);
++    if (elapsed_us) *elapsed_us = dt;
++    return true;
++}
++#endif
++
+ bool submit_tfu_locked(const TfuJobReq &req, uint64_t *elapsed_us) noexcept {
++#if MALUM_V3D_VERSION < 71
++    if (req.ioc) return submit_copy_locked(req, elapsed_us);
++#endif
+     if (!begin_job_locked()) return false;
+     clear_irq_state(0u, kHubIntTfuC | kHubIntMmuErr);
+ 
+     const uint64_t t0 = now_usec();
+-    g.hub.wr32(kTfuIia, req.iia);
+-    g.hub.wr32(kTfuIis, req.iis);
+-    g.hub.wr32(kTfuIca, req.ica);
+-    g.hub.wr32(kTfuIua, req.iua);
+-    g.hub.wr32(kTfuIoa, req.ioa);
+-    g.hub.wr32(kTfuIoc, req.ioc);
+-    g.hub.wr32(kTfuIos, req.ios);
+-    g.hub.wr32(kTfuCoef0, req.coef[0]);
+-    g.hub.wr32(kTfuCoef1, req.coef[1]);
+-    g.hub.wr32(kTfuCoef2, req.coef[2]);
+-    g.hub.wr32(kTfuCoef3, req.coef[3]);
+-    g.hub.wr32(kTfuIcfg, req.icfg | kTfuIcfgIoc);
++    start_transfer(g.hub, req);
+     const uint64_t deadline = g.irq.enabled ? make_deadline_us(200000ULL) : 0ULL;
+ 
+     uint32_t csts = 0u, sts = 0u;
+@@ -1143,28 +1143,20 @@ bool submit_tfu_locked(const TfuJobReq &req, uint64_t *elapsed_us) noexcept {
+     return true;
+ }
+ 
+-static void start_compute(const CsdJobReq &req) noexcept {
+-    for (uint32_t i = 1u; i <= 6u; ++i) {
+-        g.core0.wr32(kCsdQueuedCfg0 + 4u * i, req.cfg[i]);
+-    }
+-    g.core0.wr32(kCsdQueuedCfg7, req.cfg7);
+-    g.core0.wr32(kCsdQueuedCfg0, req.cfg[0]);
+-}
+-
+ bool submit_csd_locked(const CsdJobReq &req, uint64_t *elapsed_us) noexcept {
+     if (!begin_job_locked()) return false;
+     invalidate_gpu_caches();
+-    clear_irq_state(kIntCsdDoneV7, kHubIntMmuErr);
++    clear_irq_state(kIntCsdDone, kHubIntMmuErr);
+     const uint64_t t0 = now_usec();
+-    start_compute(req);
++    start_dispatch(g.core0, req);
+     const uint64_t deadline = g.irq.enabled ? make_deadline_us(500000ULL) : 0ULL;
+ 
+     uint32_t csts = 0u, hsts = 0u;
+-    const bool done = wait_v3d_events(kIntCsdDoneV7, kHubIntMmuErr, deadline, 500000u, csts, hsts);
++    const bool done = wait_v3d_events(kIntCsdDone, kHubIntMmuErr, deadline, 500000u, csts, hsts);
+     const bool clean = clean_gpu_caches();
+     const uint64_t dt = now_usec() - t0;
+ 
+-    if (!clean || !done || (csts & kIntCsdDoneV7) == 0u || (hsts & kHubIntMmuErr) != 0u) {
++    if (!clean || !done || (csts & kIntCsdDone) == 0u || (hsts & kHubIntMmuErr) != 0u) {
+         klog("[malum:gpu] CSD FAIL done=%d csts=0x%08x hsts=0x%08x vio=0x%08x csd=0x%08x\n", done ? 1 : 0,
+              csts, hsts, g.hub.rd32(kMmuVioAddr), g.core0.rd32(kCsdStatus));
+         (void)reset_after_fault_locked(); /* as for the TFU */
+@@ -1500,28 +1492,16 @@ bool init() noexcept {
+     const uint32_t v3d_actual = mbox::restore_v3d_clock();
+     udelay(2000u);
+ 
+-    /* 2. Deassert PM_V3DRSTN */
+-    if (g.pm.map(kPmBasePhys, 0x1000u)) {
+-        const uint32_t old = g.pm.rd32(kPmGrafx2712);
+-        if ((old & kPmV3dRstn) == 0u) {
+-            udelay(5u);
+-            g.pm.wr32(kPmGrafx2712, kPmPassword | old | kPmV3dRstn);
+-            udelay(10u);
+-        }
+-    }
+-
+-    /* 3. Power up & reset V3D 7.1 SMS */
+-    if (!g.sms.map(kV3dSmsPhys, 0x1000u)) return false;
+-    const bool sms_up = transition(g.sms, Transition::Power, udelay);
+-    const bool sms_out = transition(g.sms, Transition::Reset, udelay);
+-    if (!sms_up || !sms_out) { /* HUB and CORE0 are off limits while the block is in reset */
+-        klog("[malum:gpu] SMS power-on timeout (powered %d, out of reset %d)\n", sms_up ? 1 : 0,
+-             sms_out ? 1 : 0);
++    /* 2. Release the reset, open the bridges (v3d_soc.hpp) */
++    const bool pm_mapped = g.pm.map(kPmBasePhys, 0x1000u) || kV3dVersion >= 71u;
++    if (!pm_mapped || !g.sms.map(kV3dBridgePhys, 0x1000u)) return false;
++    if (!power_up(g.pm, g.sms, udelay)) { /* HUB and CORE0 are off limits while the block is in reset */
++        klog("[malum:gpu] power-on timeout\n");
+         return false;
+     }
+ 
+-    /* 4. Map HUB & CORE0 and identify silicon */
+-    if (!g.hub.map(kV3dHubPhys, 0x4000u) || !g.core0.map(kV3dCore0Phys, 0x6000u)) {
++    /* 3. Map HUB & CORE0 and identify silicon */
++    if (!g.hub.map(kV3dHubPhys, 0x4000u) || !g.core0.map(kV3dCore0Phys, kV3dCore0Bytes)) {
+         klog("[malum:gpu] failed to map HUB/CORE0\n");
+         return false;
+     }
+@@ -1550,9 +1530,9 @@ bool init() noexcept {
+          g.hub_ident0, tver, rev, g.iprev, g.ncores, g.nslc, g.total_qpus, g.total_qpus * 16u, g.va_width,
+          g.pa_width, v3d_actual / 1000000u);
+ 
+-    if (g.hub_ident0 != 0x42554856u || g.ver != 71u) return false;
++    if (g.hub_ident0 != 0x42554856u || g.ver != kV3dVersion) return false;
+ 
+-    /* 5. Map 4 MiB flat 1-level MMU page table + 4 KiB scratch page */
++    /* 4. Map 4 MiB flat 1-level MMU page table + 4 KiB scratch page */
+     if (!g.pt_map.map(kV3dPtPhys, kV3dPtBytes) || !g.scratch_map.map(kV3dScratchPhys, 0x1000u)) {
+         klog("[malum:gpu] failed to map MMU page table / scratch\n");
+         return false;
+@@ -1608,6 +1588,12 @@ bool init() noexcept {
+              g.bo_uncached ? "uncached (malum_bo_cache=0)" : "cached", memory_attribute(bo->kvaddr),
+              static_cast<unsigned long long>(g.clears.us));
+     }
++#if MALUM_V3D_VERSION < 71
++    if (auto *bo = create_bo_locked(kHostPageSize)) {
++        g.copy_list_va = bo->gpu_va;
++        g.copy_list = bo->kvaddr;
++    }
++#endif
+     kpi_IOLockUnlock(g.lock);
+     kpi_IOLockUnlock(g.hw_lock);
+ 
+@@ -2812,13 +2798,13 @@ inline bool is_pure_tile_scratch(const BoEntry &bo, const QueuedJob &job) noexce
+ // Both engines use the same address space and cache. Dispatch only adjacent
+ // disjoint jobs. Wait for both completion bits before cleaning or unpinning.
+ bool run_pair(const ClJobReq &cl, const CsdJobReq &csd, uint64_t &render_us, FailNote &note) noexcept {
+-    clear_irq_state(kIntFrDone | kIntCsdDoneV7, kHubIntMmuErr);
++    clear_irq_state(kIntFrDone | kIntCsdDone, kHubIntMmuErr);
+     const uint64_t start = now_usec();
+     const uint64_t deadline = g.irq.enabled ? make_deadline_us(500000ULL) : 0ULL;
+     g.core0.wr32(kCleCt1Qba, cl.rcl_start);
+     g.core0.wr32(kCleCt1Qea, cl.rcl_end);
+-    start_compute(csd);
+-    uint32_t pending = kIntFrDone | kIntCsdDoneV7;
++    start_dispatch(g.core0, csd);
++    uint32_t pending = kIntFrDone | kIntCsdDone;
+     uint64_t compute_us = 0;
+     while (pending) {
+         const uint64_t elapsed = now_usec() - start;
+@@ -2839,7 +2825,7 @@ bool run_pair(const ClJobReq &cl, const CsdJobReq &csd, uint64_t &render_us, Fai
+         }
+         const uint64_t end = now_usec() - start;
+         if (core & kIntFrDone) render_us = end;
+-        if (core & kIntCsdDoneV7) compute_us = end;
++        if (core & kIntCsdDone) compute_us = end;
+         pending &= ~core;
+     }
+     if (!clean_gpu_caches()) {
+diff --git a/malum-kext/v3d_cl_walk.hpp b/malum-kext/v3d_cl_walk.hpp
+index 0aef629..4dfda95 100644
+--- a/malum-kext/v3d_cl_walk.hpp
++++ b/malum-kext/v3d_cl_walk.hpp
+@@ -2,6 +2,7 @@
+ #include <stdint.h>
+ 
+ #include "v3d_jobs.h"
++#include "v3d_soc.hpp"
+ 
+ /* Reading a V3D 7.1 control list back after a render job stopped: packet lengths, the layout
+  * of a render control list (RCL), and where a control-list address lies for the job. The
+@@ -28,7 +29,8 @@ struct ClOpLength {
+     uint8_t op, length;
+ };
+ 
+-/* {opcode, bytes} for every V3D 7.1 packet, by opcode */
++/* {opcode, bytes} for every V3D 7.1 packet, by opcode. V3D 4.2 differs in one: CLEAR_TILE_BUFFERS (25) says
++ * which buffers. */
+ inline constexpr ClOpLength kClOpLengths[] = {
+     {0, 1},   {1, 1},   {4, 1},   {5, 1},   {6, 1},   {7, 1},   {8, 1},   {9, 1},   {10, 1},  {11, 1},
+     {12, 1},  {13, 1},  {14, 2},  {15, 5},  {16, 5},  {17, 5},  {18, 1},  {19, 1},  {20, 9},  {21, 2},
+@@ -44,6 +46,7 @@ inline constexpr ClOpLength kClOpLengths[] = {
+ /* Bytes in the packet with this opcode, the opcode byte included; 0 for one the driver never
+  * emits (the binner's own primitive packets in tile lists among them). */
+ constexpr uint8_t cl_packet_length(uint8_t op) noexcept {
++    if (kV3dVersion < 71u && op == 25u) return 2;
+     for (const ClOpLength &e : kClOpLengths)
+         if (e.op == op) return e.length;
+     return 0;
+@@ -122,8 +125,15 @@ inline RclLayout rcl_layout(const uint8_t *p, uint32_t n) noexcept {
+                 l.render_targets = (q[1] >> 4) + 1u;
+                 l.width = q[2] | (uint32_t{q[3]} << 8);
+                 l.height = q[4] | (uint32_t{q[5]} << 8);
+-                l.tile_w = 8u << ((q[7] >> 4) & 7u);
+-                l.tile_h = 8u << ((q[7] >> 7) | ((q[8] & 3u) << 1));
++                if (kV3dVersion < 71u) { /* not in the packet: from the targets, their size and MSAA */
++                    const uint32_t halvings = (l.render_targets > 2u ? 2u : l.render_targets - 1u) +
++                                              (q[6] & 3u) + ((q[6] & 4u) ? 2u : (q[6] & 8u) ? 1u : 0u);
++                    l.tile_w = 64u >> (halvings / 2u);
++                    l.tile_h = 64u >> ((halvings + 1u) / 2u);
++                } else {
++                    l.tile_w = 8u << ((q[7] >> 4) & 7u);
++                    l.tile_h = 8u << ((q[7] >> 7) | ((q[8] & 3u) << 1));
++                }
+             }
+             break;
+         case kClSupertileCfg:
+diff --git a/malum-kext/v3d_diagnostics.hpp b/malum-kext/v3d_diagnostics.hpp
+index a15edf3..009aeae 100644
+--- a/malum-kext/v3d_diagnostics.hpp
++++ b/malum-kext/v3d_diagnostics.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include "v3d_jobs.h"
++#include "v3d_soc.hpp"
+ 
+ namespace malum::v3d::diagnostics {
+ 
+@@ -65,10 +66,16 @@ namespace compute {
+ constexpr unsigned groups = 1024, batches = 16, lanes = 16;
+ constexpr unsigned instructions = 512, words = instructions + 6;
+ 
+-// Dual issue on V3D 7.1. Register pairs are disjoint between successive
++// Dual issue. Register pairs are disjoint between successive
+ // instructions and reused every fourth instruction. Add and multiply
+ // each contribute one operation per lane.
+ constexpr uint64_t arithmetic(unsigned bank) {
++#if MALUM_V3D_VERSION < 71
++    // fadd rf4b, rf4b, rf4b+1 ; fmul rf4b+2, rf4b, rf4b+1 (Mesa's encoder, gpu/host/selftest_qpu.c)
++    constexpr uint64_t banks[] = {0x5400008005fbe001ull, 0x5400018405fbe105ull, 0x5400028805fbe209ull,
++                                  0x5400038c05fbe30dull};
++    return banks[bank];
++#endif
+     const uint64_t a = bank * 4, c = a + 2;
+     const uint64_t add = (5ull << 24) | (a << 32) | (a << 6) | (a + 1);
+     const uint64_t mul = (21ull << 58) | (c << 38) | (c << 18) | ((c + 1) << 12);
+@@ -76,18 +83,20 @@ constexpr uint64_t arithmetic(unsigned bank) {
+ }
+ 
+ inline void prepare(uint64_t *program) {
+-    constexpr uint64_t nop = 0x38000000bb03f000ull;
++    // V3D 4.2 ends the thread at the first switch: its two delay slots hold no other.
++    constexpr uint64_t nop = kV3dVersion < 71 ? 0x3c003186bb800000ull : 0x38000000bb03f000ull;
++    constexpr unsigned switches = kV3dVersion < 71 ? 1 : 2;
+     constexpr uint64_t thread_switch = 1ull << 53;
+     for (unsigned i = 0; i < instructions; i += 4)
+         for (unsigned bank = 0; bank < 4; ++bank)
+             program[i + bank] = arithmetic(bank);
+     for (unsigned i = 0; i < 6; ++i)
+-        program[instructions + i] = nop | (i < 2 ? thread_switch : 0);
++        program[instructions + i] = nop | (i < switches ? thread_switch : 0);
+ }
+ 
+ constexpr MalumCsdJob request(uint32_t revision, uint32_t code, uint32_t uniforms) {
+     constexpr unsigned schedule = (1u << 26) | (15u << 20) | ((batches - 1) << 12) | (1u << 8);
+-    const unsigned count = groups * batches - (revision < 6);
++    const unsigned count = groups * batches - (kV3dVersion < 71 || revision < 6);
+     return {{groups << 16, 1u << 16, 1u << 16, schedule, count, code | 6u, uniforms}, 0};
+ }
+ 
+diff --git a/malum-kext/v3d_soc.hpp b/malum-kext/v3d_soc.hpp
+new file mode 100644
+index 0000000..cc1b80c
+--- /dev/null
++++ b/malum-kext/v3d_soc.hpp
+@@ -0,0 +1,175 @@
++#pragma once
++/* What differs between the V3D 7.1 of the Raspberry Pi 5 and the V3D 4.2 of the Raspberry Pi 4. MALUM_V3D_VERSION
++ * chooses at build time: the two boards need different kernels anyway. The V3D 4.2 side has only run on a model. */
++#include <stdint.h>
++
++#include "v3d_jobs.h"
++#include "v3d_recovery.hpp"
++
++#ifndef MALUM_V3D_VERSION
++#define MALUM_V3D_VERSION 71
++#endif
++#if MALUM_V3D_VERSION < 71
++#include "v3d42.h"
++#endif
++
++namespace malum::v3d {
++
++inline constexpr uint32_t kV3dVersion = MALUM_V3D_VERSION;
++
++#if MALUM_V3D_VERSION >= 71
++
++/* Verified BCM2712 V3D 7.1.7 physical hardware map */
++inline constexpr uint64_t kPmBasePhys     = 0x107d200000ULL;
++inline constexpr uint64_t kV3dHubPhys     = 0x1002000000ULL;
++inline constexpr uint64_t kV3dCore0Phys   = 0x1002008000ULL;
++inline constexpr uint32_t kV3dCore0Bytes  = 0x6000u;
++inline constexpr uint64_t kV3dBridgePhys  = 0x1002030800ULL; /* the system management block, SMS */
++
++/* Low-RAM V3D MMU arenas (below 0x08000000 initramfs and 0x40000000 XNU RAM) */
++inline constexpr uint64_t kV3dScratchPhys = 0x06001000ULL;  /* 4 KiB illegal-addr scratch */
++inline constexpr uint64_t kV3dPtPhys      = 0x06400000ULL;  /* 4 MiB flat 1-level PT */
++
++/* PM_GRAFX_2712 */
++inline constexpr uint32_t kPmPassword  = 0x5a000000u;
++inline constexpr uint32_t kPmGrafx2712 = 0x304u;
++inline constexpr uint32_t kPmV3dRstn   = (1u << 6);
++
++/* BCM2712 V3D 7.1 GIC-400 SPIs (bcm2712-rpi-5-b.dtb + Linux drivers/gpu/drm/v3d/v3d_irq.c):
++ *   source 0: HUB   (TFU + MMU) = GIC_SPI 250 -> GIC INTID 282
++ *   source 1: CORE0 (CL + CSD)  = GIC_SPI 249 -> GIC INTID 281 */
++inline constexpr uint32_t kV3dHubIntId = 282u;
++inline constexpr uint32_t kV3dCore0IntId = 281u;
++
++inline constexpr uint32_t kTfuCs = 0x00700u;
++inline constexpr uint32_t kCsdStatus = 0x00900u;
++inline constexpr uint32_t kIntCsdDone = (1u << 6);
++
++/* The TFU writes raster images. */
++inline constexpr bool kTfuCopiesRaster = true;
++
++template <class Registers> void start_transfer(Registers &hub, const MalumTfuJob &req) noexcept {
++    hub.wr32(0x0070cu, req.iia);
++    hub.wr32(0x00714u, req.iis);
++    hub.wr32(0x00710u, req.ica);
++    hub.wr32(0x00718u, req.iua);
++    hub.wr32(0x00720u, req.ioa);
++    hub.wr32(0x0071cu, req.ioc);
++    hub.wr32(0x00724u, req.ios);
++    for (uint32_t i = 0; i < 4u; ++i)
++        hub.wr32(0x00728u + 4u * i, req.coef[i]);
++    hub.wr32(0x00708u, req.icfg | 1u); /* ICFG with IOC starts it */
++}
++
++template <class Registers> void start_dispatch(Registers &core, const MalumCsdJob &req) noexcept {
++    for (uint32_t i = 1u; i <= 6u; ++i)
++        core.wr32(0x00930u + 4u * i, req.cfg[i]);
++    core.wr32(0x0094cu, req.cfg7);
++    core.wr32(0x00930u, req.cfg[0]);
++}
++
++/* HUB and CORE0 are off limits while the block is in reset: false leaves them so. */
++template <class Registers, class Delay> bool power_up(Registers &pm, Registers &sms, Delay delay) noexcept {
++    if (pm.valid()) {
++        const uint32_t old = pm.rd32(kPmGrafx2712);
++        if ((old & kPmV3dRstn) == 0u) {
++            delay(5u);
++            pm.wr32(kPmGrafx2712, kPmPassword | old | kPmV3dRstn);
++            delay(10u);
++        }
++    }
++    const bool up = transition(sms, Transition::Power, delay);
++    return transition(sms, Transition::Reset, delay) && up;
++}
++
++template <class Registers, class Delay> bool reset_core(Registers &, Registers &sms, Delay delay) noexcept {
++    return transition(sms, Transition::Reset, delay);
++}
++
++#else
++
++inline constexpr uint64_t kPmBasePhys    = V3D42_PM_PA;
++inline constexpr uint64_t kV3dHubPhys    = V3D42_HUB_PA;
++inline constexpr uint64_t kV3dCore0Phys  = V3D42_CORE_PA;
++inline constexpr uint32_t kV3dCore0Bytes = 0x4000u;
++inline constexpr uint64_t kV3dBridgePhys = V3D42_ASB_PA; /* the asynchronous bridges, ASB */
++
++/* Between the monitor's own memory and its payload (pack.py): the monitor has to map these 6 MiB for macOS. */
++inline constexpr uint64_t kV3dPtPhys      = 0x1a000000ULL;
++inline constexpr uint64_t kV3dScratchPhys = 0x1a400000ULL;
++
++/* One line for both. */
++inline constexpr uint32_t kV3dHubIntId = V3D42_INTID;
++inline constexpr uint32_t kV3dCore0IntId = V3D42_INTID;
++
++inline constexpr uint32_t kTfuCs = V3D42_TFU_CS;
++inline constexpr uint32_t kCsdStatus = V3D42_CSD_STATUS;
++inline constexpr uint32_t kIntCsdDone = V3D42_INT_CSDDONE;
++
++/* It writes tiled images only. A job with an output configuration, which V3D 4.2 has no register for, is a
++ * raster copy as V3D 7.1 takes it, and becomes a render job (submit_copy_locked). */
++inline constexpr bool kTfuCopiesRaster = false;
++
++/* v3d42.h's register access on the driver's mappings */
++template <class Registers, class Delay> struct Pi4Access {
++    Registers *hub, *core, *pm, *bridge;
++    Delay delay;
++
++    Registers &block(v3d42_block which) const noexcept {
++        return *(which == V3D42_HUB ? hub : which == V3D42_CORE ? core : which == V3D42_PM ? pm : bridge);
++    }
++    v3d42 access() noexcept {
++        return {this,
++                [](void *self, v3d42_block b, uint32_t offset) {
++                    return static_cast<Pi4Access *>(self)->block(b).rd32(offset);
++                },
++                [](void *self, v3d42_block b, uint32_t offset, uint32_t value) {
++                    static_cast<Pi4Access *>(self)->block(b).wr32(offset, value);
++                },
++                [](void *self, uint32_t us) { static_cast<Pi4Access *>(self)->delay(us); }};
++    }
++};
++
++template <class Registers> void start_transfer(Registers &hub, const MalumTfuJob &req) noexcept {
++    const auto none = [](uint32_t) {};
++    Pi4Access<Registers, decltype(none)> to{&hub, nullptr, nullptr, nullptr, none};
++    const v3d42 gpu = to.access();
++    const v3d42_tfu job{req.icfg, req.iia, req.iis, req.ica, req.iua, req.ioa, req.ios,
++                        {req.coef[0], req.coef[1], req.coef[2], req.coef[3]}};
++    v3d42_start_tfu(&gpu, &job);
++}
++
++template <class Registers> void start_dispatch(Registers &core, const MalumCsdJob &req) noexcept {
++    const auto none = [](uint32_t) {};
++    Pi4Access<Registers, decltype(none)> to{nullptr, &core, nullptr, nullptr, none};
++    const v3d42 gpu = to.access();
++    v3d42_start_compute(&gpu, req.cfg);
++}
++
++template <class Registers, class Delay> bool power_up(Registers &pm, Registers &asb, Delay delay) noexcept {
++    Pi4Access<Registers, Delay> to{nullptr, nullptr, &pm, &asb, delay};
++    const v3d42 gpu = to.access();
++    /* The firmware may have left it on: start from a reset in any case. */
++    if (pm.rd32(V3D42_PM_GRAFX) & V3D42_PM_V3DRSTN) (void)v3d42_power_off(&gpu);
++    return v3d42_power_on(&gpu);
++}
++
++template <class Registers, class Delay> bool reset_core(Registers &pm, Registers &asb, Delay delay) noexcept {
++    Pi4Access<Registers, Delay> to{nullptr, nullptr, &pm, &asb, delay};
++    const v3d42 gpu = to.access();
++    /* After a reset that got stuck halfway the block is off already. */
++    if (pm.rd32(V3D42_PM_GRAFX) & V3D42_PM_V3DRSTN) return v3d42_reset(&gpu);
++    return v3d42_power_on(&gpu);
++}
++
++/* The raster copy in a V3D 7.1 TFU job; false when it is another kind of job. */
++inline bool raster_copy(const MalumTfuJob &req, uint32_t tiles, v3d42_picture &copy) noexcept {
++    constexpr uint32_t rgba8ui = 101u << 16; /* raster input, 32 bits a pixel, no mip levels */
++    if (req.icfg != rgba8ui || (req.ioc & 0xffffu) || !(req.ioc >> 16)) return false;
++    copy = {req.ioa, (req.ioc >> 16) * 4u, req.iia, req.iis * 4u, req.ios & 0xffffu, req.ios >> 16, 0u, tiles};
++    return req.iis != 0u && req.iis <= V3D42_MAX_PITCH / 4u;
++}
++
++#endif
++
++} // namespace malum::v3d
 diff --git a/malum-metal/renderer/compute.h b/malum-metal/renderer/compute.h
 index ba14d48..4d24819 100644
 --- a/malum-metal/renderer/compute.h

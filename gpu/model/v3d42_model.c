@@ -369,6 +369,19 @@ static bool run_transfer(struct v3d42_model *m) {
     return ok;
 }
 
+/* a unit is done: now, or when v3d42_model_finish says so */
+static void done(struct v3d42_model *m, uint32_t bit, bool core) {
+    if (m->late) *(core ? &m->late_core : &m->late_hub) |= bit;
+    else (core ? m->core : m->hub)[INT_STS / 4] |= bit;
+}
+void v3d42_model_finish(struct v3d42_model *m) {
+    if (m->on) {
+        m->core[INT_STS / 4] |= m->late_core;
+        m->hub[INT_STS / 4] |= m->late_hub;
+    }
+    m->late_core = m->late_hub = 0;
+}
+
 /* ---- registers ---- */
 static bool known(bool core, uint32_t reg, bool write) {
     static const uint16_t hub_rw[] = {0x408, 0x40c, 0x410, 0x414, 0x418, 0x41c, 0x420, 0x424, 0x428, 0x42c, 0x430,
@@ -475,7 +488,7 @@ void v3d42_model_write(struct v3d42_model *m, uint64_t address, uint32_t value) 
                 return;
             }
             ++m->transfers;
-            if (run_transfer(m) && (value & 1)) m->hub[INT_STS / 4] |= 1u << 1;
+            if (run_transfer(m) && (value & 1)) done(m, 1u << 1, false);
             return;
         }
     } else {
@@ -490,7 +503,7 @@ void v3d42_model_write(struct v3d42_model *m, uint64_t address, uint32_t value) 
                 return;
             }
             ++m->renders;
-            if (run_render(m, m->core[0x164 / 4], value)) m->core[INT_STS / 4] |= 1u << 0;
+            if (run_render(m, m->core[0x164 / 4], value)) done(m, 1u << 0, true);
             return;
         case 0x168: /* CT0QEA */
             *r = value;
@@ -504,9 +517,9 @@ void v3d42_model_write(struct v3d42_model *m, uint64_t address, uint32_t value) 
             if (!gpu(m, m->core[0x160 / 4], false)) return;
             if (m->out_of_tiles) {
                 m->waiting_for_tiles = true;
-                m->core[INT_STS / 4] |= 1u << 2;
+                done(m, 1u << 2, true);
             } else {
-                m->core[INT_STS / 4] |= 1u << 1;
+                done(m, 1u << 1, true);
             }
             return;
         case 0x30c: /* BPOS: overflow memory */
@@ -514,7 +527,7 @@ void v3d42_model_write(struct v3d42_model *m, uint64_t address, uint32_t value) 
             if (value && m->waiting_for_tiles) {
                 if (!gpu(m, m->core[0x308 / 4], true)) return;
                 m->waiting_for_tiles = --m->out_of_tiles != 0;
-                m->core[INT_STS / 4] |= m->waiting_for_tiles ? 1u << 2 : 1u << 1;
+                done(m, m->waiting_for_tiles ? 1u << 2 : 1u << 1, true);
             }
             return;
         case 0x904: /* CSD_QUEUED_CFG0 */
@@ -526,7 +539,7 @@ void v3d42_model_write(struct v3d42_model *m, uint64_t address, uint32_t value) 
             ++m->dispatches;
             memcpy(m->last_dispatch, &m->core[0x904 / 4], sizeof m->last_dispatch);
             if (!gpu(m, m->core[0x918 / 4] & ~63u, false)) return;
-            m->core[INT_STS / 4] |= 1u << 7;
+            done(m, 1u << 7, true);
             return;
         }
     }
