@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #define MON_HOST_TEST
+void puts_(const char *s) {}
 #include "../el2/emul.c"
 static Q V[32];
 void qget(u64 n, void *b) { memcpy(b, &V[n], 16); }

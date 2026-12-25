@@ -119,6 +119,13 @@ int vdisk_mmio(u64 ipa, int wr, u32 n, u64 *v) {
     if (present && b && cfg[1][4] & 2 && ipa - b < BAR_SIZE) { u64 r = bar(ipa - b, wr, n, *v); if (!wr) *v = r; return 1; }
     return 0;
 }
+/* Every second. macOS drops a message that arrives while it has the interrupt paused, and then waits for it forever.
+ * Nothing tells us it was dropped, so repeat it while no new request comes; one too many only makes the driver look. */
+void vdisk_tick(void) {
+    static u16 seen; static u32 again;
+    if (!present || !vq.on || !ram(vq.avail, 2) || seen != vq.last) { seen = vq.last; again = 0; return; }
+    if (vq.last && again < 3) { again++; if (!(*(volatile u16 *)vq.avail & 1)) interrupt(vq.vec); }
+}
 void vdisk_status(void) { if (present) { logkv("disk read", reads); logkv("written", writes); logkv("errors", failed); } }
 /* What a stuck disk looks like: seen, answered and used positions, and where its interrupt is. */
 void vdisk_debug(void) {

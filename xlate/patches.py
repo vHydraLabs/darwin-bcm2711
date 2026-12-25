@@ -9,6 +9,9 @@ PATCHES = [
     # SECURITY: sealed-system root hash; the ramdisk and a trimmed system volume carry no valid seal.
     (0xFFFFFE000A04CFAC, PACIBSP, ret(0), "apfs _authenticate_root_hash -> 0"),
     (0xFFFFFE000A04CDEC, PACIBSP, ret(0), "apfs _is_root_hash_authentication_required -> no"),
+    # SECURITY: opening a program checks the hash of its first page as cached, and el2/emul.c rewrites cached pages
+    # (pointer authentication), so a second open would fail. Pages are still checked when they come from the disk.
+    (0xFFFFFE00083B44F8, 0x370000A8, (NOP,), "parse_machfile, first page: ignore 'tainted'"),
     # No Secure Enclave to supply the blob; without this the call waits forever.
     (0xFFFFFE0008AC27D0, PACIBSP, ret(2), "AppleImage4 __darwin_trap_ignition_get_blob -> ENOENT"),
     # AppleKeyStore: nothing below can be answered without a Secure Enclave, and each call would wait forever.
@@ -35,4 +38,11 @@ REPLACE = [
     (0xFFFFFE000A1850E0, 0xFFFFFE000A1699E0, "SHA512_compress_hwassist -> corecrypto's plain version"),
     (0xFFFFFE000A1AD5B0, "sha1_compress", "SHA1_compress -> el1/sha1.c"),
     (0xFFFFFE0008F751BC, "hw_crypt", "AppleVPKeyStore _hw_crypt -> el1/hw_crypt.c"),
+    # The Pi's framebuffer as a display: el1/display.c
+    (0xFFFFFE0008CD9938, "dsp_gpu_start", "AppleParavirtGPU::start"),
+    (0xFFFFFE0008CD004C, "dsp_shared", "AppleParavirtDisplay::setupSharedState"),
+    (0xFFFFFE0008CCF884, "dsp_online", "AppleParavirtDisplay::handleHostInterrupt"),
+    (0xFFFFFE0008CD45EC, "dsp_swap", "AppleParavirtDisplay::program_hardware_swap_gated"),
+    (0xFFFFFE0008CD50C4, "dsp_cursor", "AppleParavirtDisplay::program_hardware_cursor_gated"),
+    (0xFFFFFE0008CD3064, "dsp_tick", "AppleParavirtDisplay::start_hardware, block of the frame timer"),
 ]
