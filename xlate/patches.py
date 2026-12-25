@@ -29,6 +29,11 @@ PATCHES = [
     # SECURITY: skips the secure-root check, whose callback waits for the Secure Enclave.
     (0xFFFFFE00082CA3DC, 0x940C6388, (NOP,), "bsd_init: skip IOSecureBSDRoot"),
     (0xFFFFFE0009ACF554, PACIBSP, ret(0), "AppleFairplayTextCrypter::start -> false (30 s wait each pass)"),
+    # AppleVirtIOInputKeyboard's table of Linux key code -> HID usage (one byte each, from 0xFFFFFE00073339CE) has no
+    # entry for three keys a USB keyboard has: the ISO key next to left shift (86), print screen (99), forward delete (111).
+    (0xFFFFFE0007333A24, 0x00454400, (0x00454464,), "virtio keyboard: KEY_102ND -> ISO key (0x64)"),
+    (0xFFFFFE0007333A30, 0x00000054, (0x00004654,), "virtio keyboard: KEY_SYSRQ -> print screen (0x46)"),
+    (0xFFFFFE0007333A3C, 0x7F000049, (0x7F004C49,), "virtio keyboard: KEY_DELETE -> forward delete (0x4c)"),
 ]
 
 # Whole functions replaced by one that needs no crypto extension: (function, replacement, note).

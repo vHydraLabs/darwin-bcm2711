@@ -20,7 +20,7 @@ Experimental port of Apple's XNU kernel (**Darwin 24.6.0 / macOS 15.6.1**) runni
 | **Boot log on the USB stick** | `WORKING` | `UNTESTED` | The monitor's own PCIe / xHCI / FAT32 driver writes `LOG.TXT`; QEMU uses a simplified PCIe bridge |
 | **Interactive shell** | `NOT STARTED` | `NOT STARTED` | |
 | **Disk for the full system** | `IN PROGRESS` | `NOT STARTED` | The macOS 15.6.1 system image downloads and decrypts (`tools/system.py`); it does not boot yet |
-| **USB keyboard and mouse in macOS** | `NOT STARTED` | `NOT STARTED` | |
+| **USB keyboard and mouse in macOS** | `IN PROGRESS` | `UNTESTED` | The monitor reads boot-protocol USB keyboards and mice and gives macOS two virtio input devices (Apple's AppleVirtIOInput); in QEMU macOS's driver takes the events, typing on the desktop is not tested yet |
 | **More than one CPU core** | `UNTESTED` | `UNTESTED` | Boots with one |
 | **Graphics (VideoCore VI)** | `NOT STARTED` | `NOT STARTED` | There is no Metal driver for this GPU; the desktop depends on it |
 
