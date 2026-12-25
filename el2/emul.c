@@ -93,10 +93,34 @@ static u32 one_to_one(u32 w) {
     if ((w & 0xffffffe0) == 0xd53be0a0) return 0xd53be020 | (w & 31);
     return 0;
 }
-static int rewrite_page(u64 pc) {
+/* ---- changes to Apple's user code, made on the page in memory after its signature was checked ----
+   Each entry finds its place by the offset in the page and by the old words, so another build is left alone. A page is
+   changed when it first traps; if that is the return of the very function being changed (ret), its result is corrected too. */
+static const struct { u32 at, n; u32 from[4], to[4]; const char *what; u32 ret; u64 x0, new_x0; } upatch[] = {
+    /* SkyLight's WSSystemCanCompositeWithMetal waits 30 s for a Metal device and then aborts WindowServer. It now waits
+       1 s and returns without setting its flag, which is how SkyLight chooses its software compositor. A GPU driver
+       that is there in time is still used. */
+    {0x230, 3, {0xd2958001, 0xf2bf8461, 0xf2c000c1}, {0xd2994001, 0xf2a77341, 0xd503201f}, 0, 0, 0, 0},
+    {0x25c, 2, {0xb5000275, 0x52800028}, {0xb5000095, 0x52800028}, "WindowServer: software compositor when there is no Metal device", 0, 0, 0},
+    /* QuartzCore's framebuffer_pixel_format picks half floats (RGhA) for the chip number of a virtual machine, which is
+       ours. Its software renderer cannot draw on those: BGRA. */
+    {0x7d4, 3, {0xaa0003f4, 0x528d0833, 0x72aa48f3}, {0xaa0003f4, 0x528a4833, 0x72a848f3}, "WindowServer: BGRA pictures", 0x998, 0x52476841, 0x42475241},
+};
+static void user_patches(volatile u32 *p, u32 pc, u64 *x0) {
+    for (u32 i = 0; i < sizeof upatch / sizeof *upatch; i++) {
+        volatile u32 *q = p + upatch[i].at / 4; u32 j = 0;
+        while (j < upatch[i].n && q[j] == upatch[i].from[j]) j++;
+        if (j < upatch[i].n) continue;
+        for (j = 0; j < upatch[i].n; j++) q[j] = upatch[i].to[j];
+        if (upatch[i].ret && pc == upatch[i].ret && *x0 == upatch[i].x0) *x0 = upatch[i].new_x0;
+        if (upatch[i].what) { puts_("[mon] "); puts_(upatch[i].what); puts_("\n"); }
+    }
+}
+static int rewrite_page(u64 pc, Frame *f) {
     u32 fsc; u64 pa = guest_va(pc & ~0xfffULL, 0, 0, &fsc); if (!pa) return 0;
     volatile u32 *p = (volatile u32 *)pa;
     for (int i = 0; i < 1024; i++) { u32 r = one_to_one(p[i]); if (r) p[i] = r; }
+    user_patches(p, pc & 0xfff, &f->x[0]);
     for (u64 a = pa; a < pa + 4096; a += 64) __asm__ volatile("dc cvau, %0" ::"r"(a));
     __asm__ volatile("dsb ish\nic ialluis\ndsb ish\nisb"); return 1;
 }
@@ -210,7 +234,7 @@ static int sysreg(Frame *f, u32 w, int el0) {
 
 int emulate(Frame *f, u32 w, int el0, u64 pc, u64 spsr) {
     int r = 0; u32 top = w >> 24;
-    if (el0 && one_to_one(w) && rewrite_page(pc)) return 1; /* run the rewritten page */
+    if (el0 && one_to_one(w) && rewrite_page(pc, f)) return 1; /* run the rewritten page */
     if (top == 0xd5) r = sysreg(f, w, el0);
     else if ((w & 0x3b000000) == 0x38000000 || (w & 0x3f000000) == 0x08000000 || (w & 0x3f000000) == 0x19000000) r = atomics(f, w, el0, pc, spsr);
     else if (top == 0x4e || top == 0x5e || top == 0xce || top == 0x0e || top == 0x2e || top == 0x6e) r = crypto(w);
