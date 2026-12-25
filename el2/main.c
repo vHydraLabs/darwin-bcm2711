@@ -109,6 +109,14 @@ static void user_stack(u64 fp, u64 pc) {
     for (int i = -8; i < 8; i++) { u64 pa = guest_va(pc + 4 * i, 0, 0, &fsc); if (pa) logkv("w", *(u32 *)pa); }
     LOG("\n");
 }
+/* When XNU says a process crashed, the thread that crashed is the current one: its user registers and stack. */
+void crash_report(void) {
+    u32 fsc; u64 th = RD(tpidr_el1), pa = th ? guest_va(th + 0xf8, 0, 0, &fsc) : 0; if (!pa) return;
+    u64 ss = *(u64 *)pa; pa = ss ? guest_va(ss, 0, 0, &fsc) : 0; if (!pa) return;
+    u64 *r = (u64 *)(pa + 8);
+    LOG("\n[mon] crash"); logkv("pc", r[32]); logkv("lr", r[30]); logkv("sp", r[31]); logkv("x0", r[0]); logkv("x1", r[1]); logkv("x2", r[2]); logkv("x8", r[8]); logkv("x16", r[16]); LOG("\n");
+    user_stack(r[29], r[32]);
+}
 static void stage2_abort(Frame *f, u64 esr) {
     u64 far = RD(far_el2), ipa = (RD(hpfar_el2) >> 4 << 12) | (far & 0xfff);
     if (ipa >= 0x800000000ULL) { mmu_abort(f, esr, far); return; }

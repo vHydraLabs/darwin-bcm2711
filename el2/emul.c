@@ -100,18 +100,18 @@ static const struct { u32 at, n; u32 from[8], to[8]; const char *what; u32 ret; 
     /* SkyLight's WSSystemCanCompositeWithMetal waits 30 s for a Metal device and then aborts WindowServer. It now waits
        1 s and returns without setting its flag, which is how SkyLight chooses its software compositor. A GPU driver
        that is there in time is still used. */
-    {0x230, 3, {0xd2958001, 0xf2bf8461, 0xf2c000c1}, {0xd2994001, 0xf2a77341, 0xd503201f}, 0, 0, 0, 0},
-    {0x25c, 2, {0xb5000275, 0x52800028}, {0xb5000095, 0x52800028}, "WindowServer: software compositor when there is no Metal device", 0, 0, 0},
+    {0x230, 8, {0xd2958001, 0xf2bf8461, 0xf2c000c1, 0xd2800000, 0x9401bbda, 0xaa0003e1, 0xaa1303e0, 0x9401bb9f}, {0xd2994001, 0xf2a77341, 0xd503201f, 0xd2800000, 0x9401bbda, 0xaa0003e1, 0xaa1303e0, 0x9401bb9f}, 0, 0, 0, 0},
+    {0x25c, 8, {0xb5000275, 0x52800028, 0xd032b5a9, 0x39342128, 0xf9401fe0, 0x9401b7c2, 0xaa1403e0, 0x9401be10}, {0xb5000095, 0x52800028, 0xd032b5a9, 0x39342128, 0xf9401fe0, 0x9401b7c2, 0xaa1403e0, 0x9401be10}, "WindowServer: software compositor when there is no Metal device", 0, 0, 0},
     /* QuartzCore's framebuffer_pixel_format picks half floats (RGhA) for the chip number of a virtual machine, which is
        ours. Its software renderer cannot draw on those: BGRA. */
-    {0x7d4, 3, {0xaa0003f4, 0x528d0833, 0x72aa48f3}, {0xaa0003f4, 0x528a4833, 0x72a848f3}, "WindowServer: BGRA pictures", 0x998, 0x52476841, 0x42475241},
+    {0x7d4, 8, {0xaa0003f4, 0x528d0833, 0x72aa48f3, 0x97f98bd0, 0x1e2e1001, 0x1e212000, 0x5400012d, 0xf9415a88}, {0xaa0003f4, 0x528a4833, 0x72a848f3, 0x97f98bd0, 0x1e2e1001, 0x1e212000, 0x5400012d, 0xf9415a88}, "WindowServer: BGRA pictures", 0x998, 0x52476841, 0x42475241},
     /* TCC's TCCAccessPreflight asks tccd and waits. Every window client asks it in SLSInitialize, and at boot tccd is still
        waiting for opendirectoryd, so loginwindow never draws. Here it answers "granted" (0) without asking. */
-    {0x394, 2, {0xaa1403e1, 0x97fffb33}, {0xaa1403e1, 0xd503201f}, 0, 0, 0, 0},
-    {0x3a4, 2, {0xf9402fe8, 0xb9401913}, {0xf9402fe8, 0x52800013}, "TCC: preflight answers granted without tccd", 0, 0, 0},
+    {0x394, 8, {0xaa1403e1, 0x97fffb33, 0xaa1403e0, 0x940066f6, 0xf9402fe8, 0xb9401913, 0x910143e0, 0x52800101}, {0xaa1403e1, 0xd503201f, 0xaa1403e0, 0x940066f6, 0xf9402fe8, 0xb9401913, 0x910143e0, 0x52800101}, 0, 0, 0, 0},
+    {0x3a4, 8, {0xf9402fe8, 0xb9401913, 0x910143e0, 0x52800101, 0x9400678d, 0xf85c83a8, 0xd030da69, 0xf9403929}, {0xf9402fe8, 0x52800013, 0x910143e0, 0x52800101, 0x9400678d, 0xf85c83a8, 0xd030da69, 0xf9403929}, "TCC: preflight answers granted without tccd", 0, 0, 0},
     /* The same for TCCAccessPreflightWithAuditToken, which WindowServer asks before it lets a client watch events. */
-    {0x9e4, 2, {0xaa1403e1, 0x97ffe19f}, {0xaa1403e1, 0xd503201f}, 0, 0, 0, 0},
-    {0x9f4, 2, {0xf94033e8, 0xb9401913}, {0xf94033e8, 0x52800013}, "TCC: audit-token preflight answers granted without tccd", 0, 0, 0},
+    {0x9e4, 8, {0xaa1403e1, 0x97ffe19f, 0xaa1403e0, 0x94004d62, 0xf94033e8, 0xb9401913, 0x910163e0, 0x52800101}, {0xaa1403e1, 0xd503201f, 0xaa1403e0, 0x94004d62, 0xf94033e8, 0xb9401913, 0x910163e0, 0x52800101}, 0, 0, 0, 0},
+    {0x9f4, 8, {0xf94033e8, 0xb9401913, 0x910163e0, 0x52800101, 0x94004df9, 0xf85c83a8, 0x9030da49, 0xf9403929}, {0xf94033e8, 0x52800013, 0x910163e0, 0x52800101, 0x94004df9, 0xf85c83a8, 0x9030da49, 0xf9403929}, "TCC: audit-token preflight answers granted without tccd", 0, 0, 0},
     /* corecrypto's AccelerateCrypto_SHA256_compress uses the SHA256 instructions, each one a trap here (code signing hashes
        every page it checks). It now jumps to AccelerateCrypto_SHA256_compress_arm64neon, the same work in plain NEON. */
     {0x880, 5, {0xd503245f, 0xb0000123, 0xb5000041, 0xd65f03c0, 0x9137c063}, {0xd503245f, 0x14009aff, 0xb5000041, 0xd65f03c0, 0x9137c063}, "corecrypto: SHA256 in NEON instead of the SHA instructions", 0, 0, 0},

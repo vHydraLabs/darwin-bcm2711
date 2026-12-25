@@ -292,6 +292,9 @@ void board_watch(u8 c) {                                                     /* 
     static const char end[] = "MACH Reboot", panic[] = "panic(cpu"; static u32 k, q;
     q = c == (u8)panic[q] ? q + 1 : c == (u8)panic[0];
     if (q == sizeof panic - 1) { q = 0; con_show(1); }
+    static const char dump[] = "Denying core dump for pid"; static u32 d; extern void crash_report(void);
+    d = c == (u8)dump[d] ? d + 1 : c == (u8)dump[0];
+    if (d == sizeof dump - 1) { d = 0; crash_report(); }
     k = c == (u8)end[k] ? k + 1 : c == (u8)end[0];
     if (k == sizeof end - 1) { board_diagnose(); board_halt(); }
 }
