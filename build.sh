@@ -21,6 +21,7 @@ Va a pedir la contraseña de este Mac (para armar el disco y para grabar el pend
 puede acceder a un volumen, decí que sí. No cierres esta ventana ni la tapa del Mac hasta que diga "Listo".
 
 EOF
+    rm -f $O/disco.img                                  # lo que dejó a medias una corrida que falló: se arma de cero
     lugar=$(df -k . | awk 'NR == 2 { print int($4 / 1048576) }')
     [ -f $D/system.img.ok ] && [ -f $D/cryptex.img.ok ] && libre=22 || libre=40
     [ $modo = imagen ] && libre=$((libre + 20))

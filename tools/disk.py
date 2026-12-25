@@ -343,7 +343,9 @@ def finish(img):
 def main():
     a = sys.argv[1:]
     if a[:1] == ["fetch"] and len(a) == 2: fetch(Path(a[1]))
-    elif a[:1] == ["image"] and len(a) == 4: build(Path(a[1]), a[2], int(a[3]) // MiB * MiB)
+    elif a[:1] == ["image"] and len(a) == 4:
+        try: build(Path(a[1]), a[2], int(a[3]) // MiB * MiB)
+        except BaseException: Path(a[2]).unlink(missing_ok=True); raise      # a half-made disk only takes up room
     elif a == ["uuid"]: print(SYSTEM_UUID)
     elif a[:1] == ["uuid"] and len(a) == 2: print(system_uuid(a[1]))
     else: sys.exit(__doc__)
