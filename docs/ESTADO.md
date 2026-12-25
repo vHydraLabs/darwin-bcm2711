@@ -1,6 +1,6 @@
 # Estado (25 dic 2026)
 
-- **Pi 4 real:** el monitor, el kernel de macOS 15.6.1 y el ramdisk arrancan. La prueba de gráficos (`dsptest=1`) se ve por HDMI a 1920x1080. LOG.TXT se guarda en el pendrive. Mouse y teclado todavía no funcionan: falta el driver USB para macOS.
+- **Pi 4 real:** el monitor, el kernel de macOS 15.6.1 y el ramdisk arrancan. La prueba de gráficos (`dsptest=1`) se ve por HDMI a 1920x1080. LOG.TXT se guarda en el pendrive. Mouse y teclado: ver abajo ("teclado y mouse"); en la Pi real todavía no se probaron.
 - **macOS completo desde el disco (QEMU):** con 4 núcleos, macOS llega a la **pantalla de inicio de sesión completa** (fondo, hora, nombre y contraseña), dibujada por WindowServer con el compositor por software. Esto fue en QEMU con un Cortex-A76 (`PI4_CPU=cortex-a76-arm-cpu`), que tiene las instrucciones atómicas (LSE). Con el Cortex-A72 de la Pi, el mismo arranque es mucho más lento: el monitor emula unos 27 millones de atómicas una por una y, en 20 minutos, no pasa de la pantalla negra.
 - **Arreglos de esta etapa:**
   - El monitor ahora maneja 4 núcleos: el timer de cada núcleo, un candado para el USB y el disco, y una tabla del kernel propia para cada núcleo que arranca.
@@ -25,3 +25,20 @@ Los archivos de Apple (kernelcache, sistema, caché dyld) nunca se suben a este 
 En QEMU (Cortex-A76, 4 núcleos, disco ya usado una vez) el inicio de sesión automático del usuario `pi` llega al
 escritorio: Finder, barra de menú y Dock, unos 25 minutos después de encender. El fondo sale amarillo liso (falta
 ver por qué). WindowServer ya no se cae: nunca "aplana" ventanas con Metal (dos parches de SkyLight en el monitor).
+
+## 25/12: teclado y mouse
+
+macOS no tiene driver para el USB de la Pi, pero sí para el teclado y el mouse "virtio" de las máquinas virtuales de
+Apple (AppleVirtIOInput). El monitor ahora busca teclados y mouses USB (en todos los puertos y hubs, también detrás
+del hub USB 2 de la Pi), los lee unas 100 veces por segundo y se los pasa a macOS como dos dispositivos virtio más,
+en el mismo bus PCIe virtual que el disco. Las luces del teclado (mayúsculas) vuelven al teclado.
+
+- Probado en QEMU: el monitor recibe las teclas y el mouse (`tests/usb_hid.sh`), y el driver de macOS las toma y
+  pide más. Todavía falta verlo en la pantalla (escribir en el login, mover el puntero): en las pruebas, la pantalla
+  quedó negra después del login.
+- Un driver de DriverKit (AppleUserHIDEventDriver) quiso tomar uno de los dos y nunca arrancó ("user server
+  timeout"), igual que IOUserDockChannelSerial en todos los arranques. Si macOS no usa el driver del kernel en su
+  lugar, las teclas no llegan a las aplicaciones: es lo próximo que hay que mirar.
+- Se agregaron tres teclas que faltaban en la tabla de Apple: la tecla ISO (`<>`, al lado de shift izquierdo),
+  imprimir pantalla y suprimir.
+- Falta: enchufar teclado o mouse con macOS ya andando (hoy tienen que estar conectados al encender).
