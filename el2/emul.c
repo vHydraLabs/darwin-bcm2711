@@ -204,6 +204,17 @@ int crypto(u32 w) {
     return 0;
 }
 
+/* ---- half precision (FEAT_FP16), which the A72 does not have: only the moves, which is what Apple's code uses it for ---- */
+static int fp16(Frame *f, u32 w) {
+    u32 rd = w & 31, rn = w >> 5 & 31; Q q = {{0, 0}};
+    if ((w & 0xffe01fe0) == 0x1ee01000) {                    /* FMOV Hd, #imm */
+        u32 i = w >> 13 & 0xff, b6 = i >> 6 & 1;
+        q.h[0] = (i >> 7) << 15 | (!b6) << 14 | (b6 ? 3 : 0) << 12 | (i >> 4 & 3) << 10 | (i & 15) << 6; qput(rd, &q); return 1; }
+    if ((w & 0x7ffffc00) == 0x1ee70000) { q.h[0] = X(f, rn); qput(rd, &q); return 1; }          /* FMOV Hd, Wn/Xn */
+    if ((w & 0x7ffffc00) == 0x1ee60000) { qget(rn, &q); setX(f, rd, q.h[0]); return 1; }      /* FMOV Wd/Xd, Hn */
+    return 0;
+}
+
 /* ---- system registers ---- */
 static int sysreg(Frame *f, u32 w, int el0) {
     int rd = w >> 21 & 1; u32 rt = w & 31, k = w >> 5 & 0x7fff, op0 = w >> 19 & 3, op1 = w >> 16 & 7, n = w >> 12 & 15, m = w >> 8 & 15, op2 = w >> 5 & 7; u64 v = rd ? 0 : X(f, rt);
@@ -239,12 +250,14 @@ static int sysreg(Frame *f, u32 w, int el0) {
     return 1;
 }
 
+u64 emul_count[4];   /* user atomics, user crypto, kernel atomics, kernel crypto */
 int emulate(Frame *f, u32 w, int el0, u64 pc, u64 spsr) {
     int r = 0; u32 top = w >> 24;
     if (el0 && one_to_one(w) && rewrite_page(pc, f)) return 1; /* run the rewritten page */
     if (top == 0xd5) r = sysreg(f, w, el0);
-    else if ((w & 0x3b000000) == 0x38000000 || (w & 0x3f000000) == 0x08000000 || (w & 0x3f000000) == 0x19000000) r = atomics(f, w, el0, pc, spsr);
-    else if (top == 0x4e || top == 0x5e || top == 0xce || top == 0x0e || top == 0x2e || top == 0x6e) r = crypto(w);
+    else if ((w & 0x3b000000) == 0x38000000 || (w & 0x3f000000) == 0x08000000 || (w & 0x3f000000) == 0x19000000) { r = atomics(f, w, el0, pc, spsr); emul_count[el0 ? 0 : 2]++; }
+    else if ((top & 0x7f) == 0x1e && (w >> 22 & 3) == 3) r = fp16(f, w);
+    else if (top == 0x4e || top == 0x5e || top == 0xce || top == 0x0e || top == 0x2e || top == 0x6e) { r = crypto(w); emul_count[el0 ? 1 : 3]++; }
     if (r == 1 && el0) WR(elr_el1, pc + 4);
     return r;
 }

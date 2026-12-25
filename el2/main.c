@@ -25,7 +25,7 @@ void io_lock(void) {
 void io_unlock(void) { if (--io_depth == 0) __atomic_store_n(&io_owner, 0, __ATOMIC_RELEASE); }
 
 static void dump(Frame *f, const char *why) {
-    if (f->spsr & 15) con_show(1);
+    /* the screen stays macOS's: a fatal stop or a panic takes it back (board.c) */
     puts_("\n[mon] "); puts_(why); logkv("cpu", cpuid()); logkv("esr2", RD(esr_el2)); logkv("far2", RD(far_el2));
     logkv("hpfar", RD(hpfar_el2)); logkv("elr", f->elr); logkv("spsr", f->spsr);
     puts_("\n[mon]"); logkv("esr1", RD(esr_el1)); logkv("far1", RD(far_el1)); logkv("elr1", RD(elr_el1)); logkv("vbar", RD(vbar_el1)); puts_("\n");
