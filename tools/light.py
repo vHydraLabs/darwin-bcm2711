@@ -11,13 +11,14 @@ from pathlib import Path
 DAEMONS_1 = "rapportd icloud.searchpartyd backupd coreduetd dasd peakpowermanagerd iomfb_fdr_loader lskdd fairplayd"
 AGENTS_1 = """rapportd duetexpertd parsecd accessibility.axassetsd intelligenceflowd intelligenceplatformd imagent
 ap.promotedcontentd ap.adprivacyd"""
-# Hardware a Pi 4 does not have, servers nobody uses here, telemetry, updates, iCloud, Siri, games, phones.
+# Hardware a Pi 4 does not have, servers nobody uses here, telemetry, updates, iCloud, Siri, games, phones. bluetoothd stays:
+# WindowServer looks it up at start and retries without end when it is missing.
 DAEMONS_2 = """AirPlayXPCHelper AppleQEMUGuestAgent AssetCache.builtin AssetCacheLocatorService AssetCacheManagerService
 AssetCacheTetheratorService CSCSupportd GameController.gamecontrollerd ManagedClient.cloudconfigurationd ManagedClient.enroll
 ManagedClient.startup ODSAgent PerfPowerServices PerfPowerServicesExtended PowerUIAgent SubmitDiagInfo WirelessRadioManager
 accessoryupdaterd adid airport.wps airportd analyticsd aned aneuserd aonsensed appleh13camerad appleh16camerad appleseed.fbahelperd
 applessdstatistics appstored apsd attentionawarenessd audioanalyticsd avbdeviced awdd backupd-helper betaenrollmentd biomed
-biometrickitd bluetoothd BluetoothUIService bosreporter boswatcher cameracaptured contextstored corekdld corercd corespeechd_system
+biometrickitd BluetoothUIService bosreporter boswatcher cameracaptured contextstored corekdld corercd corespeechd_system
 countryd dprivacyd dspluginhelperd ecosystemanalyticsd eoshostd familycontrols filesystems.userfsd findmy.findmybeaconingd
 findmymacd findmymacmessenger firmwaresyncd gamepolicyd griddatad handwritingd audio.isolated.historicalaudiod icloud.findmydeviced
 idleassetsd ifdreader installcoordinationd iomfb_bics_daemon kcgend lightsoutmanagementd liquiddetectiond locationd
