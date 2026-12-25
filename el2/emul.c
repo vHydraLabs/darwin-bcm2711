@@ -96,7 +96,7 @@ static u32 one_to_one(u32 w) {
 /* ---- changes to Apple's user code, made on the page in memory after its signature was checked ----
    Each entry finds its place by the offset in the page and by the old words, so another build is left alone. A page is
    changed when it first traps; if that is the return of the very function being changed (ret), its result is corrected too. */
-static const struct { u32 at, n; u32 from[4], to[4]; const char *what; u32 ret; u64 x0, new_x0; } upatch[] = {
+static const struct { u32 at, n; u32 from[8], to[8]; const char *what; u32 ret; u64 x0, new_x0; } upatch[] = {
     /* SkyLight's WSSystemCanCompositeWithMetal waits 30 s for a Metal device and then aborts WindowServer. It now waits
        1 s and returns without setting its flag, which is how SkyLight chooses its software compositor. A GPU driver
        that is there in time is still used. */
@@ -114,11 +114,12 @@ static const struct { u32 at, n; u32 from[4], to[4]; const char *what; u32 ret; 
     {0x9f4, 2, {0xf94033e8, 0xb9401913}, {0xf94033e8, 0x52800013}, "TCC: audit-token preflight answers granted without tccd", 0, 0, 0},
     /* corecrypto's AccelerateCrypto_SHA256_compress uses the SHA256 instructions, each one a trap here (code signing hashes
        every page it checks). It now jumps to AccelerateCrypto_SHA256_compress_arm64neon, the same work in plain NEON. */
-    {0x880, 2, {0xd503245f, 0xb0000123}, {0xd503245f, 0x14009aff}, "corecrypto: SHA256 in NEON instead of the SHA instructions", 0, 0, 0},
+    {0x880, 5, {0xd503245f, 0xb0000123, 0xb5000041, 0xd65f03c0, 0x9137c063}, {0xd503245f, 0x14009aff, 0xb5000041, 0xd65f03c0, 0x9137c063}, "corecrypto: SHA256 in NEON instead of the SHA instructions", 0, 0, 0},
     /* AppKit's -[NSApplication _initializeSafeAperture] asks LaunchServices whether the app wants the notch compatibility
        mode. At first boot lsd is busy building its database for many minutes, and loginwindow waits there before its
        first window. There is no notch: it returns at once. */
-    {0xa4c, 3, {0xd503237f, 0xa9bd57f6, 0xa9014ff4}, {0xd65f03c0, 0xa9bd57f6, 0xa9014ff4}, "AppKit: no notch compatibility check", 0, 0, 0},
+    /* Its prologue is common: the adrp and add after it are what make it this function. */
+    {0xa4c, 8, {0xd503237f, 0xa9bd57f6, 0xa9014ff4, 0xa9027bfd, 0x910083fd, 0xaa0003f3, 0xd034ced5, 0x910be2a0}, {0xd65f03c0, 0xa9bd57f6, 0xa9014ff4, 0xa9027bfd, 0x910083fd, 0xaa0003f3, 0xd034ced5, 0x910be2a0}, "AppKit: no notch compatibility check", 0, 0, 0},
 };
 static int user_patches(volatile u32 *p, u32 pc, u64 *x0) {
     int done = 0;
