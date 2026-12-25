@@ -153,7 +153,7 @@ void el2_main(u64 c) {
     if (c == 0) board_early();
     /* XNU's reset code runs with its MMU off; HCR_EL2.DC keeps those accesses cacheable and coherent. */
     mmu_init_cpu(c);
-    if (c == 0) { con_start(); LOG("\n[mon] malum-pi4 v6 monitor, EL2"); logkv("midr", RD(midr_el1)); logkv("mmfr0", RD(id_aa64mmfr0_el1)); logkv("cntfrq", RD(cntfrq_el0)); logkv("fb", fb_base); logkv("w", fb_w); logkv("h", fb_h); board_status();
+    if (c == 0) { con_start(); LOG("\n[mon] malum-pi4 v7 monitor, EL2"); logkv("midr", RD(midr_el1)); logkv("mmfr0", RD(id_aa64mmfr0_el1)); logkv("cntfrq", RD(cntfrq_el0)); logkv("fb", fb_base); logkv("w", fb_w); logkv("h", fb_h); board_status();
 #ifdef GPU_TEST                                                 /* gpu/boot: test the graphics processor instead of starting macOS */
         void gpu_test(void); gpu_test(); board_halt();
 #endif

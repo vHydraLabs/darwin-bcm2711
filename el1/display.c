@@ -199,8 +199,8 @@ void dsp_online(void *d) {
 }
 
 /* ---- self-test: boot argument dsptest=1 ----
- * Does from a kernel thread what WindowServer does: finds the display by its class, opens it, and shows 90 frames of two
- * alternating IOSurfaces with a moving box and a cursor, through Apple's swap queue. */
+ * Does from a kernel thread what WindowServer does: finds the display by its class, opens it, and shows frames of two
+ * alternating IOSurfaces with a moving box and a cursor, through Apple's swap queue, until the machine is turned off. */
 #define IOSleep CALL(void, 0xfffffe00084e8e98, u32)
 #define number(v) CALL(void *, 0xfffffe00084af4e8, u64, u32)(v, 32)
 #define setObject CALL(int, 0xfffffe000847be54, void *, const char *, void *)
@@ -213,7 +213,7 @@ static void *new_surface(void *root, void *task, u32 w, u32 h) {
 static u8 *writable(void *surf) { void *m = SURFACE_MD(surf) ? mapMemory(SURFACE_MD(surf), 0) : 0; return m ? mapAddress(m) + SURFACE_OFFSET(surf) : 0; }
 static void scene(u32 *p, u32 row, u32 w, u32 h, u32 n) {
     static const u32 bars[] = {0xffffff, 0xffff00, 0x00ffff, 0x00ff00, 0xff00ff, 0xff0000, 0x0000ff, 0x202020};
-    u32 bx = (w - w / 4) * n / 90, by = h / 3, bw = w / 4, bh = h / 3;
+    u32 bx = (w - w / 4) * n / 90, by = h / 3, bw = w / 4, bh = h / 3;                       /* n: 0..90 */
     for (u32 y = 0; y < h; y++) for (u32 x = 0; x < w; x++) {
         u32 v = (x * 90 / w + 20) << 16 | (y * 80 / h + 30) << 8 | (200 - y * 90 / h);
         if (y < h / 8) v = bars[x * 8 / w];
@@ -234,24 +234,31 @@ static void self_test(void *arg, int wait) {
     for (int i = 0; i < 2; i++) { surf[i] = new_surface(root, task, w, h); px[i] = surf[i] ? writable(surf[i]) : 0; if (!px[i]) { say("dsp: test: no surface\n", 0, 0, 0, 0, 0); return; } }
     cur = new_surface(root, task, 32, 32); u32 *c = cur ? (u32 *)writable(cur) : 0; if (!c) return;
     for (u32 y = 0; y < 24; y++) for (u32 x = 0; x <= y && x < 16; x++) c[y * (SURFACE_ROW(cur) / 4) + x] = x == 0 || x == y || y == 23 || x == 15 ? 0xffffffff : 0xff000000;
-    u64 t0 = 0, t1, hz; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
-    for (u32 n = 0; n < 90; n++) {
-        u32 id = 0, a, b;
-        scene((u32 *)px[n & 1], SURFACE_ROW(surf[n & 1]), w, h, n);
-        if (!n) __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(t0));
+    u64 t0, t1, hz, shown0; u32 said = 0; __asm__ volatile("mrs %0, cntfrq_el0\nisb\nmrs %1, cntvct_el0" : "=r"(hz), "=r"(t0));
+    shown0 = state(d)->frames; u32 drawn0 = 0;
+    for (u32 n = 0;; n++) {                                  /* forever: the box goes right and back, the cursor along a diagonal */
+        u32 id = 0, a, b, k = n % 180, m = k < 90 ? k : 180 - k, before = __atomic_load_n(&state(d)->frames, __ATOMIC_RELAXED);
+        scene((u32 *)px[n & 1], SURFACE_ROW(surf[n & 1]), w, h, m);
         a = CALL(u32, VT(d, 281), void *, u32 *, void *)(d, &id, uc);
         for (u32 i = 0; i < 0x400; i++) rec[i] = 0;
         rec[152 / 4] = id; rec[332 / 4] = rec[336 / 4] = 3;                                        /* both layers */
         rec[0x9c / 4] = CALL(u32, 0xfffffe0009aaa964, void *)(surf[n & 1]); rec[0xa0 / 4] = CALL(u32, 0xfffffe0009aaa964, void *)(cur);
         rec[0xac / 4 + 2] = rec[0x10c / 4 + 2] = w; rec[0xac / 4 + 3] = rec[0x10c / 4 + 3] = h;      /* source and destination: x, y, w, h */
         rec[0xbc / 4 + 2] = rec[0x11c / 4 + 2] = 32; rec[0xbc / 4 + 3] = rec[0x11c / 4 + 3] = 32;
-        rec[0x11c / 4] = w / 4 + n * w / 200; rec[0x11c / 4 + 1] = h / 4 + n * h / 200;
+        rec[0x11c / 4] = w / 4 + m * w / 200; rec[0x11c / 4 + 1] = h / 4 + m * h / 200;
         b = CALL(u32, VT(d, 282), void *, void *, void *, u32 *)(d, rec, uc, 0);
         if (n < 3 || a || b) say("dsp: test: frame %u, start %x, submit %x, swap %u\n", n, a, b, id, 0);
         if (a || b) break;
+        /* Draw the next frame only once this one is on the screen: otherwise Apple's queue drops frames and the box jumps. */
+        for (u32 i = 0; i < 100 && __atomic_load_n(&state(d)->frames, __ATOMIC_RELAXED) == before; i++) IOSleep(1);
+        for (u32 i = 0; i < 100 && __atomic_load_n(&state(d)->busy, __ATOMIC_RELAXED); i++) IOSleep(1);
+        __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(t1));
+        if (t1 - t0 >= (said < 3 ? 10 : 60) * hz) {                                               /* every 10 s, later every minute */
+            u32 shown = state(d)->frames - shown0;
+            say("dsp: test: %u frames drawn, %u shown in %u ms\n", n + 1 - drawn0, shown, (t1 - t0) * 1000 / hz, 0, 0);
+            said++; t0 = t1; shown0 = state(d)->frames; drawn0 = n + 1;
+        }
     }
-    __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(t1));
-    IOSleep(200); say("dsp: test: done, %u frames shown in %u ms\n", state(d)->frames, (t1 - t0) * 1000 / hz, 0, 0, 0);
     for (;;) IOSleep(1000000);
 }
 
