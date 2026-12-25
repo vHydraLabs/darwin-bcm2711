@@ -43,7 +43,10 @@ compilan de nuevo; tras cambiar `el1/`, `el2/` o `xlate/patches.py`, ejecuta con
 ## Qué deberías ver
 
 Por HDMI, usa el puerto más cercano al USB-C. Tras el arranque del firmware y la carga de 342 MB sale
-el logo y `[mon] malum-pi4 v5 monitor`, después `Darwin Kernel Version 24.6.0` y al final `enabling USB`.
+el logo y `[mon] malum-pi4 v6 monitor`, después `Darwin Kernel Version 24.6.0`. Unos segundos más tarde, la v6 muestra la
+prueba de gráficos: barras de colores arriba, un fondo degradado azul y violeta, una ventana gris que cruza la pantalla y
+un cursor. La dibuja el driver de pantalla nuevo, por el mismo camino que usará macOS, y se queda en la última imagen.
+No es el escritorio de macOS. Para arrancar sin la prueba: `bash build.sh --cmdline "debug=0x14e serial=3 -v -noprogress keepsyms=1 rd=md0"`.
 Por serie es lo mismo: 115200 baudios, GPIO 14 (TX), GPIO 15 (RX) y masa, a 3,3 V.
 
 Cuando macOS lleva unos segundos callado, o falla, el monitor guarda todo lo mostrado en `LOG.TXT`, en el pendrive, y avisa con
