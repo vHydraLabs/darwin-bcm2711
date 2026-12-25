@@ -132,7 +132,7 @@ def main():
     A("--disk", metavar="UUID", help="boot from this APFS volume, on the second partition of the USB stick, instead of the ramdisk")
     A("--ramdisk", type=Path); A("--trustcache", type=Path); A("--cpus", type=int, default=1)
     A("--ram-top", type=lambda s: int(s, 0), default=0x80000000); A("--freq", type=int, default=54000000)
-    A("--cmdline", default="debug=0x14e serial=3 -v -noprogress keepsyms=1 rd=md0")
+    A("--cmdline", default="debug=0x14e serial=3 -v -noprogress keepsyms=1 rd=md0 dsptest=1")
     A("--qemu", default="qemu-system-aarch64"); A("--run", type=int, default=0); A("--qemu-args", default="")
     A("--reuse", action="store_true", help="keep the kernel translated by a previous run")
     A("--bundle", action="store_true", help="boot QEMU from the SD card payload instead of preloaded memory")
