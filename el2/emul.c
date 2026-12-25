@@ -105,6 +105,13 @@ static const struct { u32 at, n; u32 from[4], to[4]; const char *what; u32 ret; 
     /* QuartzCore's framebuffer_pixel_format picks half floats (RGhA) for the chip number of a virtual machine, which is
        ours. Its software renderer cannot draw on those: BGRA. */
     {0x7d4, 3, {0xaa0003f4, 0x528d0833, 0x72aa48f3}, {0xaa0003f4, 0x528a4833, 0x72a848f3}, "WindowServer: BGRA pictures", 0x998, 0x52476841, 0x42475241},
+    /* TCC's TCCAccessPreflight asks tccd and waits. Every window client asks it in SLSInitialize, and at boot tccd is still
+       waiting for opendirectoryd, so loginwindow never draws. Here it answers "granted" (0) without asking. */
+    {0x394, 2, {0xaa1403e1, 0x97fffb33}, {0xaa1403e1, 0xd503201f}, 0, 0, 0, 0},
+    {0x3a4, 2, {0xf9402fe8, 0xb9401913}, {0xf9402fe8, 0x52800013}, "TCC: preflight answers granted without tccd", 0, 0, 0},
+    /* The same for TCCAccessPreflightWithAuditToken, which WindowServer asks before it lets a client watch events. */
+    {0x9e4, 2, {0xaa1403e1, 0x97ffe19f}, {0xaa1403e1, 0xd503201f}, 0, 0, 0, 0},
+    {0x9f4, 2, {0xf94033e8, 0xb9401913}, {0xf94033e8, 0x52800013}, "TCC: audit-token preflight answers granted without tccd", 0, 0, 0},
 };
 static void user_patches(volatile u32 *p, u32 pc, u64 *x0) {
     for (u32 i = 0; i < sizeof upatch / sizeof *upatch; i++) {
