@@ -23,6 +23,12 @@ void io_lock(void) {
     io_depth = 1;
 }
 void io_unlock(void) { if (--io_depth == 0) __atomic_store_n(&io_owner, 0, __ATOMIC_RELEASE); }
+int io_trylock(void) {
+    u32 me = cpuid() + 1, free_ = 0;
+    if (__atomic_load_n(&io_owner, __ATOMIC_ACQUIRE) == me) { io_depth++; return 1; }
+    if (!__atomic_compare_exchange_n(&io_owner, &free_, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+    io_depth = 1; return 1;
+}
 
 static void dump(Frame *f, const char *why) {
     /* the screen stays macOS's: a fatal stop or a panic takes it back (board.c) */

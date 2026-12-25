@@ -4,7 +4,7 @@
 #define GICD 0xff841000ULL
 #define GICC 0xff842000ULL
 #define TIMER 27
-#define HEART 26 /* EL2's own timer */
+#define HEART 26 /* EL2's own timer: 100 times a second */
 #define SR(op0, op1, n, m, op2) (((op0) & 1) << 14 | (op1) << 11 | (n) << 7 | (m) << 3 | (op2))
 #define QLEN 256
 static struct { u16 q[QLEN]; u32 head, tail, active, fiq, fiq_active, pmr, grp0, grp1, ctlr; } vc[4];
@@ -35,7 +35,7 @@ void gic_init_cpu(u32 c) {
     MMIO(GICC) = 7 | 3 << 9;           /* both groups (the view decides which exist), AckCtl, split EOI/deactivate */
     vc[c].head = vc[c].tail = vc[c].active = vc[c].fiq = vc[c].fiq_active = 0;
     WR(cnthctl_el2, 3); WR(cntvoff_el2, 0);
-    if (!c) { WR(cnthp_tval_el2, RD(cntfrq_el0)); WR(cnthp_ctl_el2, 1); }
+    if (!c) { WR(cnthp_tval_el2, RD(cntfrq_el0) / 100); WR(cnthp_ctl_el2, 1); }
 }
 void gic_irq(Frame *f) {
     u32 c = cpuid(); int beat = 0;
@@ -43,12 +43,15 @@ void gic_irq(Frame *f) {
         u32 iar = MMIO(GICC + 0xc), id = iar & 0x3ff;
         if (id >= 1020) break;
         MMIO(GICC + 0x10) = iar;
-        if (id == HEART) { WR(cnthp_tval_el2, RD(cntfrq_el0)); ISB(); MMIO(GICC + 0x1000) = iar; beat = 1; }
+        if (id == HEART) { WR(cnthp_tval_el2, RD(cntfrq_el0) / 100); ISB(); MMIO(GICC + 0x1000) = iar; beat = 1; }
         else if (id == TIMER) vc[c].fiq = 1;
         else { if (id < 16) sgi_got[c]++; vc[c].q[vc[c].tail % QLEN] = iar; vc[c].tail++; }
     }
     update(c);
-    if (beat) { if (c == 0) { io_lock(); vdisk_tick(); io_unlock(); } board_tick(f); }
+    if (!beat) return;
+    static u32 beats; if (io_trylock()) { usb_poll(); io_unlock(); }   /* keyboards and mice; busy: the disk's own wait takes their reports */
+    if (++beats % 100) return;
+    io_lock(); vdisk_tick(); io_unlock(); board_tick(f);                    /* once a second */
 }
 int gic_sysreg(u32 k, int read, u64 *v) {
     u32 c = cpuid();
