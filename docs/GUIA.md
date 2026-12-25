@@ -43,9 +43,10 @@ compilan de nuevo; tras cambiar `el1/`, `el2/` o `xlate/patches.py`, ejecuta con
 ## Qué deberías ver
 
 Por HDMI, usa el puerto más cercano al USB-C. Tras el arranque del firmware y la carga de 342 MB sale
-el logo y `[mon] malum-pi4 v6 monitor`, después `Darwin Kernel Version 24.6.0`. Unos segundos más tarde, la v6 muestra la
+el logo y `[mon] malum-pi4 v7 monitor`, después `Darwin Kernel Version 24.6.0`. Unos segundos más tarde, la v7 muestra la
 prueba de gráficos: barras de colores arriba, un fondo degradado azul y violeta, una ventana gris que cruza la pantalla y
-un cursor. La dibuja el driver de pantalla nuevo, por el mismo camino que usará macOS, y se queda en la última imagen.
+un cursor. La dibuja el driver de pantalla nuevo, por el mismo camino que usará macOS, y se mueve hasta que apagas la Pi.
+Cada minuto, `LOG.TXT` dice cuántos cuadros llegaron a la pantalla.
 No es el escritorio de macOS. Para arrancar sin la prueba: `bash build.sh --cmdline "debug=0x14e serial=3 -v -noprogress keepsyms=1 rd=md0"`.
 Por serie es lo mismo: 115200 baudios, GPIO 14 (TX), GPIO 15 (RX) y masa, a 3,3 V.
 
@@ -62,7 +63,7 @@ Si se para antes, las últimas líneas (una foto vale) dicen dónde. Las que emp
   este chip, y emula el GICv3, el reloj y las instrucciones restantes.
 - `el1/`: código añadido al kernel. SHA-1 y AES por software, y `display.c`, la pantalla: crea el monitor que el kernel ya trae
   para máquinas virtuales (`AppleParavirtDisplay`) sin su GPU y copia con la CPU cada fotograma, y el cursor, a la salida HDMI.
-  Con el argumento de arranque `dsptest=1` muestra 90 fotogramas de prueba. El texto del monitor vuelve si macOS falla.
+  Con el argumento de arranque `dsptest=1` muestra una animación de prueba sin fin. El texto del monitor vuelve si macOS falla.
 - `pack.py`: monta todo. `--run 60 --bundle` lo arranca en QEMU 10.1 en vez de crear la SD.
 - `tools/`, `tests/`: depuración y pruebas. QEMU no simula cachés: `tools/icache_check.c` es un complemento suyo que avisa
   si se ejecuta código que un Cortex-A72 real podría no ver.
