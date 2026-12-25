@@ -43,3 +43,19 @@ en el mismo bus PCIe virtual que el disco. Las luces del teclado (mayúsculas) v
 - Se agregaron tres teclas que faltaban en la tabla de Apple: la tecla ISO (`<>`, al lado de shift izquierdo),
   imprimir pantalla y suprimir.
 - Falta: enchufar teclado o mouse con macOS ya andando (hoy tienen que estar conectados al encender).
+
+## 25/12: el procesador de la Pi (Cortex-A72)
+
+Probado en QEMU con el mismo procesador que la Pi 4 (antes las pruebas usaban un A76, que tiene más instrucciones):
+
+- loginwindow y otros procesos se caían con "instrucción no definida": Apple usa aritmética de media precisión
+  (FP16), que el A72 no tiene. El monitor ahora la hace: operaciones, comparaciones, conversiones y las versiones
+  vectoriales, pasando por precisión simple (da el mismo resultado). Con esto no se cae más ninguno.
+- AES: corecrypto usa las instrucciones AES de Apple, que el A72 no tiene, y el monitor las hacía una por una
+  (más de 10 millones de veces por arranque). Ahora corecrypto elige su AES por software (Gladman para CBC,
+  LibTomCrypt para ECB). Las funciones de ECB están en páginas que nunca paran en el monitor: se parchean desde la
+  primera trampa de AES, que dice dónde está cargada la biblioteca compartida.
+- El informe "quiet for 25 s" lista ahora las instrucciones que más paran en el monitor (`[mon] hot`), para saber
+  qué arreglar después.
+- En QEMU el A72 es mucho más lento que el A76: a los 25 minutos ya corren WindowServer, Dock, Finder y el fondo,
+  y en la pantalla se ve el cursor.

@@ -131,6 +131,14 @@ static const struct { u32 at, n; u32 from[8], to[8]; const char *what; u32 ret; 
     /* The other way into it: a window already being flattened, whose representation is not an IOSurface, goes to the
        Metal compositor too. It is unflattened instead (the same call as above, reason 1). */
     {0x048, 8, {0xaa0003f8, 0xf941a668, 0x39490108, 0xf9401800, 0x7100051f, 0x54001481, 0xf9403800, 0xf9019a60}, {0xaa0003f8, 0xf941a668, 0x39490108, 0xf9401800, 0x7100051f, 0x540001a1, 0xf9403800, 0xf9019a60}, "WindowServer: no Metal flattening", 0, 0, 0},
+    /* corecrypto picks its AES code by returning a mode table: the ARM one uses the AES instructions, which the A72 of
+       the Pi 4 does not have, so each one trapped (some 800 thousand while booting). These return the plain C
+       implementations that corecrypto also carries (LibTomCrypt for ECB, Gladman for CBC). CTR, CFB and OFB are built
+       on ECB. The CBC decryption entry starts inside the CBC encryption one's 8 words, so it must stay after it. */
+    {0xd20, 8, {0x903795a0, 0x910e6000, 0xd65f03c0, 0x52800b08, 0x90000010, 0x9138e210, 0xdac123f0, 0xa9004008}, {0x903795a0, 0x910da000, 0xd65f03c0, 0x52800b08, 0x90000010, 0x9138e210, 0xdac123f0, 0xa9004008}, "corecrypto: AES ECB encryption: LibTomCrypt", 0, 0, 0},
+    {0xe24, 8, {0x90379560, 0x911fe000, 0xd65f03c0, 0x90379560, 0x91208000, 0xd65f03c0, 0xd503237f, 0xd10103ff}, {0x90379560, 0x910f2000, 0xd65f03c0, 0x90379560, 0x91208000, 0xd65f03c0, 0xd503237f, 0xd10103ff}, "corecrypto: AES CBC encryption: Gladman", 0, 0, 0},
+    {0xe30, 8, {0x90379560, 0x91208000, 0xd65f03c0, 0xd503237f, 0xd10103ff, 0xa90157f6, 0xa9024ff4, 0xa9037bfd}, {0x90379560, 0x91114000, 0xd65f03c0, 0xd503237f, 0xd10103ff, 0xa90157f6, 0xa9024ff4, 0xa9037bfd}, "corecrypto: AES CBC decryption: Gladman", 0, 0, 0},
+    {0x4dc, 8, {0xb0379540, 0x9115c000, 0xd65f03c0, 0xb0379540, 0x9111c000, 0xd65f03c0, 0xa9402029, 0xd37ff908}, {0xb0379540, 0x911ce000, 0xd65f03c0, 0xb0379540, 0x9111c000, 0xd65f03c0, 0xa9402029, 0xd37ff908}, "corecrypto: AES ECB decryption: LibTomCrypt", 0, 0, 0},
 };
 static int user_patches(volatile u32 *p, u32 pc, u64 *x0) {
     int done = 0;
@@ -160,6 +168,31 @@ static int patch_page(u64 pc, Frame *f) {
     if (!user_patches((volatile u32 *)pa, pc & 0xfff, &f->x[0])) return 0;
     for (u64 a = pa; a < pa + 4096; a += 64) __asm__ volatile("dc cvau, %0" ::"r"(a));
     __asm__ volatile("dsb ish\nic ialluis\ndsb ish\nisb"); return 1;
+}
+
+/* The corecrypto ECB getters sit on pages that never trap, so their patches above would never go in. An AES trap at
+   one of these places in libcorecrypto tells where the shared cache is (its slide is the same in every process), and
+   the getters' pages are patched from there. Unslid addresses of macOS 15.6.1 (24G90). */
+static const struct { u64 pc; u32 w[4]; } cc_anchor[] = {
+    {0x180206e04, {0x4e284841, 0x4e050021, 0x6e211c00, 0x5e010461}},   /* ccaes_arm_encrypt_key256 */
+    {0x180206e48, {0x4e284847, 0x4e0500e7, 0x6e271cc6, 0x6e066047}},
+    {0x1801d4824, {0x4e284887, 0x4e2868e7, 0x4e2848a7, 0x4e2868e7}},   /* Decrypt_Main_Loop_End */
+};
+static const u64 cc_getter[] = {0x1801d3d20, 0x1801df4dc};           /* ccaes_ecb_encrypt_mode, ccaes_ecb_decrypt_mode */
+static int patch_page(u64 pc, Frame *f);
+static void cc_getters(u64 pc, Frame *f) {
+    static u64 slide = ~0ULL; static u32 tick;
+    if (slide == ~0ULL) {
+        for (u32 i = 0; i < sizeof cc_anchor / sizeof *cc_anchor; i++) {
+            u64 d = pc - cc_anchor[i].pc; if (d & 0x3fff) continue;
+            u32 fsc; u64 pa = guest_va(pc, 0, 0, &fsc); if (!pa || (pa & 0xfff) > 0xff0) continue;
+            volatile u32 *q = (volatile u32 *)pa; u32 j = 0; while (j < 4 && q[j] == cc_anchor[i].w[j]) j++;
+            if (j == 4) { slide = d; LOG("[mon] shared cache found"); logkv("slide", d); LOG("\n"); break; }
+        }
+        if (slide == ~0ULL) return;
+    }
+    if (tick++ & 1023) return;                                        /* now and then: a getter page may be mapped later */
+    for (u32 i = 0; i < sizeof cc_getter / sizeof *cc_getter; i++) patch_page(cc_getter[i] + slide, f);
 }
 
 /* ---- AES, SHA, SHA3, PMULL, dot product ---- */
@@ -235,14 +268,184 @@ int crypto(u32 w) {
 }
 
 /* ---- half precision (FEAT_FP16), which the A72 does not have: only the moves, which is what Apple's code uses it for ---- */
-static int fp16(Frame *f, u32 w) {
-    u32 rd = w & 31, rn = w >> 5 & 31; Q q = {{0, 0}};
+/* ---- half precision (FEAT_FP16): Apple's code uses it everywhere, the A72 has only the conversions ----
+   Each half is widened to single precision, the A72 does the operation there, and the result is rounded back to half.
+   Single precision has more than twice the bits of half plus two, so +, -, *, / and the square root come out exactly as
+   the half instruction would give them. v29-v31 are borrowed and given back; FPCR is the guest's own. */
+static u32 h2s(u32 h) { u32 r; __asm__ volatile("fmov s30, %w1\n fcvt s30, h30\n fmov %w0, s30" : "=r"(r) : "r"(h) : "v30"); return r; }
+static u32 s2h(u32 x) { u32 r; __asm__ volatile("fmov s30, %w1\n fcvt h30, s30\n fmov %w0, s30" : "=r"(r) : "r"(x) : "v30"); return r & 0xffff; }
+#define S2(ins) __asm__ volatile("fmov s30, %w1\n fmov s31, %w2\n " ins " s30, s30, s31\n fmov %w0, s30" : "=r"(r) : "r"(a), "r"(b) : "v30", "v31")
+#define S1(ins) __asm__ volatile("fmov s30, %w1\n " ins " s30, s30\n fmov %w0, s30" : "=r"(r) : "r"(a) : "v30")
+/* op: 0 mul 1 div 2 add 3 sub 4 max 5 min 6 maxnm 7 minnm 8 nmul 9 mulx 10 abd 11 recps 12 rsqrts */
+static u32 h_op2(u32 op, u32 ha, u32 hb) {
+    u32 a = h2s(ha), b = h2s(hb), r = 0;
+    switch (op) {
+    case 0: S2("fmul"); break; case 1: S2("fdiv"); break; case 2: S2("fadd"); break; case 3: S2("fsub"); break;
+    case 4: S2("fmax"); break; case 5: S2("fmin"); break; case 6: S2("fmaxnm"); break; case 7: S2("fminnm"); break;
+    case 8: S2("fnmul"); break; case 9: S2("fmulx"); break; case 10: S2("fabd"); break; case 11: S2("frecps"); break;
+    case 12: S2("frsqrts"); break;
+    }
+    return s2h(r);
+}
+/* op: 0 mov 1 abs 2 neg 3 sqrt 8 frintn 9 frintp 10 frintm 11 frintz 12 frinta 14 frintx 15 frinti 16 recpe 17 rsqrte */
+static int h_op1(u32 op, u32 ha, u32 *out) {
+    u32 a = h2s(ha), r = 0;
+    switch (op) {
+    case 0: *out = ha; return 1; case 1: *out = ha & 0x7fff; return 1; case 2: *out = ha ^ 0x8000; return 1;
+    case 3: S1("fsqrt"); break; case 8: S1("frintn"); break; case 9: S1("frintp"); break; case 10: S1("frintm"); break;
+    case 11: S1("frintz"); break; case 12: S1("frinta"); break; case 14: S1("frintx"); break; case 15: S1("frinti"); break;
+    case 16: S1("frecpe"); break; case 17: S1("frsqrte"); break;
+    default: return 0;
+    }
+    *out = s2h(r); return 1;
+}
+static u32 h_cmp(u32 ha, u32 hb, int e) {                   /* NZCV in bits 31:28 */
+    u32 a = h2s(ha), b = h2s(hb); u64 n;
+    if (e) __asm__ volatile("fmov s30, %w1\n fmov s31, %w2\n fcmpe s30, s31\n mrs %0, nzcv" : "=r"(n) : "r"(a), "r"(b) : "v30", "v31", "cc");
+    else __asm__ volatile("fmov s30, %w1\n fmov s31, %w2\n fcmp s30, s31\n mrs %0, nzcv" : "=r"(n) : "r"(a), "r"(b) : "v30", "v31", "cc");
+    return n;
+}
+static u32 h_fma(u32 ha, u32 hb, u32 hc, int neg_prod, int neg_add) {   /* c + a*b, signs as asked */
+    u32 a = h2s(ha ^ (neg_prod ? 0x8000 : 0)), b = h2s(hb), c = h2s(hc ^ (neg_add ? 0x8000 : 0)), r;
+    __asm__ volatile("fmov s29, %w1\n fmov s30, %w2\n fmov s31, %w3\n fmadd s30, s29, s30, s31\n fmov %w0, s30" : "=r"(r) : "r"(a), "r"(b), "r"(c) : "v29", "v30", "v31");
+    return s2h(r);
+}
+/* half to integer, rounding r: 0 nearest even, 1 +inf, 2 -inf, 3 zero, 4 nearest away; u unsigned; x 64 bits */
+static u64 h_toint(u32 h, int rm, int u, int x) {
+    u32 a = h2s(h); u64 r = 0;
+#define CV(i) __asm__ volatile("fmov s30, %w1\n " i : "=r"(r) : "r"(a) : "v30")
+    switch (rm * 4 + u * 2 + x) {
+    case 0: CV("fcvtns %w0, s30"); r &= 0xffffffff; break;  case 1: CV("fcvtns %x0, s30"); break;
+    case 2: CV("fcvtnu %w0, s30"); r &= 0xffffffff; break;  case 3: CV("fcvtnu %x0, s30"); break;
+    case 4: CV("fcvtps %w0, s30"); r &= 0xffffffff; break;  case 5: CV("fcvtps %x0, s30"); break;
+    case 6: CV("fcvtpu %w0, s30"); r &= 0xffffffff; break;  case 7: CV("fcvtpu %x0, s30"); break;
+    case 8: CV("fcvtms %w0, s30"); r &= 0xffffffff; break;  case 9: CV("fcvtms %x0, s30"); break;
+    case 10: CV("fcvtmu %w0, s30"); r &= 0xffffffff; break; case 11: CV("fcvtmu %x0, s30"); break;
+    case 12: CV("fcvtzs %w0, s30"); r &= 0xffffffff; break; case 13: CV("fcvtzs %x0, s30"); break;
+    case 14: CV("fcvtzu %w0, s30"); r &= 0xffffffff; break; case 15: CV("fcvtzu %x0, s30"); break;
+    case 16: CV("fcvtas %w0, s30"); r &= 0xffffffff; break; case 17: CV("fcvtas %x0, s30"); break;
+    case 18: CV("fcvtau %w0, s30"); r &= 0xffffffff; break; case 19: CV("fcvtau %x0, s30"); break;
+    }
+#undef CV
+    return r;
+}
+static u32 h_fromint(u64 v, int u, int x) {                 /* through double: exact for 32 bits, one rounding to half */
+    u32 r;
+    if (!x) v = u ? (u32)v : (u64)(s64)(s32)v;
+    if (u) __asm__ volatile("fmov d30, %1\n ucvtf d30, d30\n fcvt h30, d30\n fmov %w0, s30" : "=r"(r) : "r"(v) : "v30");
+    else __asm__ volatile("fmov d30, %1\n scvtf d30, d30\n fcvt h30, d30\n fmov %w0, s30" : "=r"(r) : "r"(v) : "v30");
+    return r & 0xffff;
+}
+static int cond(u32 c, u32 nzcv) {
+    u32 n = nzcv >> 31 & 1, z = nzcv >> 30 & 1, cc = nzcv >> 29 & 1, v = nzcv >> 28 & 1, r;
+    switch (c >> 1) { case 0: r = z; break; case 1: r = cc; break; case 2: r = n; break; case 3: r = v; break;
+    case 4: r = cc && !z; break; case 5: r = n == v; break; case 6: r = n == v && !z; break; default: r = 1; }
+    return (c & 1) && c != 15 ? !r : r;
+}
+static void setnzcv(u32 n) { WR(spsr_el1, (RD(spsr_el1) & ~0xf0000000ULL) | (n & 0xf0000000)); }
+
+static int fp16_scalar(Frame *f, u32 w) {
+    u32 rd = w & 31, rn = w >> 5 & 31, rm = w >> 16 & 31; Q q = {{0, 0}}, n, m, a;
     if ((w & 0xffe01fe0) == 0x1ee01000) {                    /* FMOV Hd, #imm */
         u32 i = w >> 13 & 0xff, b6 = i >> 6 & 1;
         q.h[0] = (i >> 7) << 15 | (!b6) << 14 | (b6 ? 3 : 0) << 12 | (i >> 4 & 3) << 10 | (i & 15) << 6; qput(rd, &q); return 1; }
     if ((w & 0x7ffffc00) == 0x1ee70000) { q.h[0] = X(f, rn); qput(rd, &q); return 1; }          /* FMOV Hd, Wn/Xn */
     if ((w & 0x7ffffc00) == 0x1ee60000) { qget(rn, &q); setX(f, rd, q.h[0]); return 1; }      /* FMOV Wd/Xd, Hn */
+    if ((w & 0xffe00c00) == 0x1ee00800 && (w >> 12 & 15) <= 8) {                             /* FMUL ... FNMUL */
+        qget(rn, &n); qget(rm, &m); q.h[0] = h_op2(w >> 12 & 15, n.h[0], m.h[0]); qput(rd, &q); return 1; }
+    if ((w & 0xffe07c00) == 0x1ee04000) {                                                     /* FMOV, FABS, FNEG, FSQRT, FRINT* */
+        u32 o; qget(rn, &n); if (!h_op1(w >> 15 & 63, n.h[0], &o)) return 0; q.h[0] = o; qput(rd, &q); return 1; }
+    if ((w & 0xffe0fc07) == 0x1ee02000) {                                                     /* FCMP, FCMPE, with #0 */
+        qget(rn, &n); qget(rm, &m); setnzcv(h_cmp(n.h[0], w & 8 ? 0 : m.h[0], w >> 4 & 1)); return 1; }
+    if ((w & 0xffe00c00) == 0x1ee00400) {                                                     /* FCCMP, FCCMPE */
+        qget(rn, &n); qget(rm, &m); u32 c = w >> 12 & 15;
+        setnzcv(cond(c, RD(spsr_el1)) ? h_cmp(n.h[0], m.h[0], w >> 4 & 1) : (w & 15) << 28); return 1; }
+    if ((w & 0xffe00c00) == 0x1ee00c00) {                                                     /* FCSEL */
+        qget(rn, &n); qget(rm, &m); q.h[0] = cond(w >> 12 & 15, RD(spsr_el1)) ? n.h[0] : m.h[0]; qput(rd, &q); return 1; }
+    if ((w & 0xffc00000) == 0x1fc00000) {                                                     /* FMADD, FMSUB, FNMADD, FNMSUB */
+        u32 ra = w >> 10 & 31, o1 = w >> 21 & 1, o0 = w >> 15 & 1; qget(rn, &n); qget(rm, &m); qget(ra, &a);
+        q.h[0] = h_fma(n.h[0], m.h[0], a.h[0], o0 ^ o1, o1); qput(rd, &q); return 1; }
+    if ((w & 0x7f20fc00) == 0x1e200000 && (w >> 22 & 3) == 3) {                               /* half <-> integer */
+        u32 rmode = w >> 19 & 3, op = w >> 16 & 7, x = w >> 31;
+        if (op <= 1 || op == 4 || op == 5) { qget(rn, &n); setX(f, rd, h_toint(n.h[0], op >= 4 ? 4 : (rmode == 0 ? 0 : rmode == 1 ? 1 : rmode == 2 ? 2 : 3), op & 1, x)); return 1; }
+        if ((op == 2 || op == 3) && rmode == 0) { q.h[0] = h_fromint(X(f, rn), op & 1, x); qput(rd, &q); return 1; }
+    }
     return 0;
+}
+
+static u32 sat16(u64 v, int u) {                            /* a 32-bit conversion result, saturated to a 16-bit lane */
+    if (u) return (u32)v > 0xffff ? 0xffff : (u32)v;
+    s32 x = (s32)v; return (u16)(x > 32767 ? 32767 : x < -32768 ? -32768 : x);
+}
+/* Advanced SIMD on halves: three registers the same, two registers misc. Lanes one by one through the scalar helpers. */
+static int fp16_vector(u32 w) {
+    u32 rd = w & 31, rn = w >> 5 & 31, rm = w >> 16 & 31, lanes = w >> 30 & 1 ? 8 : 4, U = w >> 29 & 1, A = w >> 23 & 1; Q d, n, m, r = {{0, 0}};
+    if ((w & 0x9f60c400) == 0x0e400400) {                    /* three same */
+        u32 op = w >> 11 & 7, k = U << 4 | A << 3 | op; qget(rd, &d); qget(rn, &n); qget(rm, &m);
+        for (u32 i = 0; i < lanes; i++) {
+            u32 x = n.h[i], y = m.h[i], v, c;
+            /* pairwise forms take their pairs from n then m */
+            u32 px = i < lanes / 2 ? n.h[2 * i] : m.h[2 * i - lanes], py = i < lanes / 2 ? n.h[2 * i + 1] : m.h[2 * i + 1 - lanes];
+            switch (k) {
+            case 0x00: v = h_op2(6, x, y); break;  case 0x01: v = h_fma(x, y, d.h[i], 0, 0); break;
+            case 0x02: v = h_op2(2, x, y); break;  case 0x03: v = h_op2(9, x, y); break;
+            case 0x04: c = h_cmp(x, y, 0); v = (c >> 30 & 1) ? 0xffff : 0; break;               /* FCMEQ */
+            case 0x06: v = h_op2(4, x, y); break;  case 0x07: v = h_op2(11, x, y); break;
+            case 0x08: v = h_op2(7, x, y); break;  case 0x09: v = h_fma(x, y, d.h[i], 1, 0); break;
+            case 0x0a: v = h_op2(3, x, y); break;  case 0x0e: v = h_op2(5, x, y); break;  case 0x0f: v = h_op2(12, x, y); break;
+            case 0x10: v = h_op2(6, px, py); break; case 0x12: v = h_op2(2, px, py); break;
+            case 0x13: v = h_op2(0, x, y); break;
+            case 0x14: c = h_cmp(x, y, 1); v = (c >> 29 & 1) && !(c >> 28 & 1) ? 0xffff : 0; break;  /* FCMGE: C set, V clear */
+            case 0x15: c = h_cmp(x & 0x7fff, y & 0x7fff, 1); v = (c >> 29 & 1) && !(c >> 28 & 1) ? 0xffff : 0; break;       /* FACGE */
+            case 0x16: v = h_op2(4, px, py); break; case 0x17: v = h_op2(1, x, y); break;
+            case 0x18: v = h_op2(7, px, py); break; case 0x1a: v = h_op2(10, x, y); break;
+            case 0x1c: c = h_cmp(x, y, 1); v = c >> 28 == 2 ? 0xffff : 0; break;                /* FCMGT: only C set */
+            case 0x1d: c = h_cmp(x & 0x7fff, y & 0x7fff, 1); v = c >> 28 == 2 ? 0xffff : 0; break;
+            case 0x1e: v = h_op2(5, px, py); break;
+            default: return 0;
+            }
+            r.h[i] = v;
+        }
+        qput(rd, &r); return 1;
+    }
+    if ((w & 0x9f7e0c00) == 0x0e780800) {                    /* two registers misc */
+        u32 op = w >> 12 & 31, k = U << 6 | A << 5 | op; qget(rn, &n);
+        for (u32 i = 0; i < lanes; i++) {
+            u32 x = n.h[i], v, c;
+            switch (k) {
+            case 0x18: h_op1(8, x, &v); break;  case 0x19: h_op1(10, x, &v); break;
+            case 0x1a: v = sat16(h_toint(x, 0, 0, 0), 0); break; case 0x1b: v = sat16(h_toint(x, 2, 0, 0), 0); break; case 0x1c: v = sat16(h_toint(x, 4, 0, 0), 0); break;
+            case 0x1d: v = h_fromint((u64)(long)(short)x, 0, 1); break;
+            case 0x2c: c = h_cmp(x, 0, 1); v = c >> 28 == 2 ? 0xffff : 0; break;                /* FCMGT #0 */
+            case 0x2d: c = h_cmp(x, 0, 0); v = (c >> 30 & 1) ? 0xffff : 0; break;               /* FCMEQ #0 */
+            case 0x2e: c = h_cmp(x, 0, 1); v = (c >> 31 & 1) ? 0xffff : 0; break;               /* FCMLT #0 */
+            case 0x2f: v = x & 0x7fff; break;
+            case 0x38: h_op1(9, x, &v); break;  case 0x39: h_op1(11, x, &v); break;
+            case 0x3a: v = sat16(h_toint(x, 1, 0, 0), 0); break; case 0x3b: v = sat16(h_toint(x, 3, 0, 0), 0); break;
+            case 0x3d: h_op1(16, x, &v); break;
+            case 0x58: h_op1(12, x, &v); break; case 0x59: h_op1(14, x, &v); break;
+            case 0x5a: v = sat16(h_toint(x, 0, 1, 0), 1); break; case 0x5b: v = sat16(h_toint(x, 2, 1, 0), 1); break; case 0x5c: v = sat16(h_toint(x, 4, 1, 0), 1); break;
+            case 0x5d: v = h_fromint(x, 1, 1); break;
+            case 0x6c: c = h_cmp(x, 0, 1); v = (c >> 29 & 1) && !(c >> 28 & 1) ? 0xffff : 0; break; /* FCMGE #0 */
+            case 0x6d: c = h_cmp(x, 0, 1); v = ((c >> 31 & 1) || (c >> 30 & 1)) && !(c >> 28 & 1) ? 0xffff : 0; break; /* FCMLE #0 */
+            case 0x6f: v = x ^ 0x8000; break;
+            case 0x79: h_op1(15, x, &v); break;
+            case 0x7a: v = sat16(h_toint(x, 1, 1, 0), 1); break; case 0x7b: v = sat16(h_toint(x, 3, 1, 0), 1); break;
+            case 0x7d: h_op1(17, x, &v); break; case 0x7f: h_op1(3, x, &v); break;
+            default: return 0;
+            }
+            r.h[i] = v;
+        }
+        qput(rd, &r); return 1;
+    }
+    return 0;
+}
+static int fp16(Frame *f, u32 w, int vec) {
+    Q s29, s30, s31; qget(29, &s29); qget(30, &s30); qget(31, &s31);
+    int r = vec ? fp16_vector(w) : fp16_scalar(f, w);
+    /* the result went to the guest register with qput; give back what the helpers borrowed unless it is the result */
+    u32 rd = w & 31; if (rd != 29) qput(29, &s29); if (rd != 30) qput(30, &s30); if (rd != 31) qput(31, &s31);
+    return r;
 }
 
 /* ---- system registers ---- */
@@ -281,13 +484,28 @@ static int sysreg(Frame *f, u32 w, int el0) {
 }
 
 u64 emul_count[4];   /* user atomics, user crypto, kernel atomics, kernel crypto */
+/* Where the traps come from: the busiest instruction words, kept roughly (a small table, the smallest count is replaced). */
+static struct { u64 pc; u32 w, n; } hot[32];
+static void count_hot(u64 pc, u32 w) {
+    u32 lo = 0;
+    for (u32 i = 0; i < 32; i++) { if (hot[i].pc == pc) { hot[i].n++; return; } if (hot[i].n < hot[lo].n) lo = i; }
+    hot[lo].pc = pc; hot[lo].w = w; hot[lo].n = 1;
+}
+void emul_hot_report(void) {
+    for (u32 k = 0; k < 8; k++) {
+        u32 b = 0; for (u32 i = 1; i < 32; i++) if (hot[i].n > hot[b].n) b = i;
+        if (!hot[b].n) break;
+        LOG("\n[mon] hot"); logkv("pc", hot[b].pc); logkv("insn", hot[b].w); logkv("n", hot[b].n); hot[b].n = 0; hot[b].pc = 0;
+    }
+}
 int emulate(Frame *f, u32 w, int el0, u64 pc, u64 spsr) {
     int r = 0; u32 top = w >> 24;
     if (el0 && one_to_one(w) && rewrite_page(pc, f)) return 1; /* run the rewritten page */
     if (top == 0xd5) r = sysreg(f, w, el0);
-    else if ((w & 0x3b000000) == 0x38000000 || (w & 0x3f000000) == 0x08000000 || (w & 0x3f000000) == 0x19000000) { r = atomics(f, w, el0, pc, spsr); emul_count[el0 ? 0 : 2]++; if (r == 1 && el0) tramp_patch(pc, w); }
-    else if ((top & 0x7f) == 0x1e && (w >> 22 & 3) == 3) r = fp16(f, w);
-    else if (top == 0x4e || top == 0x5e || top == 0xce || top == 0x0e || top == 0x2e || top == 0x6e) { if (el0 && (top == 0x5e || top == 0xce)) patch_page(pc, f); r = crypto(w); emul_count[el0 ? 1 : 3]++; }
+    else if ((w & 0x3b000000) == 0x38000000 || (w & 0x3f000000) == 0x08000000 || (w & 0x3f000000) == 0x19000000) { r = atomics(f, w, el0, pc, spsr); emul_count[el0 ? 0 : 2]++; if (el0) count_hot(pc, w); if (r == 1 && el0) tramp_patch(pc, w); }
+    else if (((top & 0x7f) == 0x1e || (top & 0x7f) == 0x1f) && (w >> 22 & 3) == 3) r = fp16(f, w, 0);
+    else if ((top & 0x9f) == 0x0e && ((w & 0x9f60c400) == 0x0e400400 || (w & 0x9f7e0c00) == 0x0e780800) && (r = fp16(f, w, 1))) ;
+    else if (top == 0x4e || top == 0x5e || top == 0xce || top == 0x0e || top == 0x2e || top == 0x6e) { if (el0 && (top == 0x5e || top == 0xce)) patch_page(pc, f); if (el0 && (w & 0xffff0c00) == 0x4e280800) cc_getters(pc, f); r = crypto(w); emul_count[el0 ? 1 : 3]++; if (el0) count_hot(pc, w); }
     if (r == 1 && el0) WR(elr_el1, pc + 4);
     return r;
 }
