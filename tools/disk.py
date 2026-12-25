@@ -141,7 +141,10 @@ def create(img, size, system):
     s = Path(system).stat().st_size; parts = layout(size)
     if s > (parts[0][2] - parts[0][1] + 1) * 512: stop("el pendrive es muy chico")
     with open(img, "wb") as f:
-        f.truncate(size); gpt(f, size // 512, [p[:4] for p in parts])
+        # Macintosh HD starts as big as Apple's container and the space after it is left free: "diskutil apfs
+        # resizeContainer ... 0" grows a container only into free space that follows its partition, never inside it.
+        first = parts[0][1]; table = [(parts[0][0], first, first + (s + MiB - 1) // MiB * (MiB // 512) - 1, parts[0][3])] + [p[:4] for p in parts[1:]]
+        f.truncate(size); gpt(f, size // 512, table)
         f.seek(parts[0][1] * 512); done = 0
         with open(system, "rb") as i:
             for b in iter(lambda: i.read(16 * MiB), b""):       # every block, zeros too: the image is sparse, the stick is not blank
