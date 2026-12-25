@@ -1,0 +1,2492 @@
+diff --git a/malum-metal/renderer/compute.h b/malum-metal/renderer/compute.h
+index ba14d48..4d24819 100644
+--- a/malum-metal/renderer/compute.h
++++ b/malum-metal/renderer/compute.h
+@@ -5,18 +5,25 @@
+ #include <broadcom/common/v3d_csd.h>
+ 
+ // The built-in fill and SAXPY shaders use 64 invocations per group,
+-// in four SIMD16 batches. V3D 7.1.7 expects the actual batch count.
++// in four SIMD16 batches. V3D 7.1.7 expects the actual batch count, V3D 4.2 one less.
+ static inline MalumCsdJob malum_compute_request(uint32_t address, const MalumProgram *shader,
+                                                 uint32_t uniforms, uint32_t groups) {
+     const unsigned workgroup = 64, batches = workgroup / 16;
+     const unsigned one = 1u << V3D_CSD_CFG012_WG_COUNT_SHIFT;
+-    const unsigned schedule = V3D_CSD_CFG3_OVERLAP_WITH_PREV | (15u << V3D_CSD_CFG3_MAX_SG_ID_SHIFT) |
++    const unsigned overlap =
++        V3D_VERSION >= 71 ? V3D_CSD_CFG3_OVERLAP_WITH_PREV | (15u << V3D_CSD_CFG3_MAX_SG_ID_SHIFT) : 0;
++    const unsigned schedule = overlap |
+                               ((batches - 1) << V3D_CSD_CFG3_BATCHES_PER_SG_M1_SHIFT) |
+                               (1u << V3D_CSD_CFG3_WGS_PER_SG_SHIFT) |
+                               (workgroup << V3D_CSD_CFG3_WG_SIZE_SHIFT);
+     if (shader->threads == 4) address |= V3D_CSD_CFG5_THREADING;
+     if (shader->single_seg) address |= V3D_CSD_CFG5_SINGLE_SEG;
++#if V3D_VERSION < 71
++    address |= V3D_CSD_CFG5_PROPAGATE_NANS;
++    return (MalumCsdJob){.cfg = {groups * one, one, one, schedule, groups * batches - 1, address, uniforms}};
++#else
+     return (MalumCsdJob){.cfg = {groups * one, one, one, schedule, groups * batches, address, uniforms}};
++#endif
+ }
+ 
+ static inline bool malum_compute(MalumRenderer *ctx, bool saxpy, MalumBindings bindings, uint32_t groups,
+diff --git a/malum-metal/renderer/context.h b/malum-metal/renderer/context.h
+index 2584555..0f6d10a 100644
+--- a/malum-metal/renderer/context.h
++++ b/malum-metal/renderer/context.h
+@@ -6,6 +6,10 @@
+ #include <string.h>
+ #include "../../malum-kext/v3d_jobs.h"
+ 
++#ifndef V3D_VERSION
++#define V3D_VERSION 71
++#endif
++
+ typedef struct {
+     uint32_t handle, gpuVa;
+     uint64_t size;
+@@ -30,6 +34,7 @@ typedef struct {
+     MalumRenderTarget target;
+     MalumCommandStream binning, rendering;
+     uint32_t indirect_bytes, vertex_bytes;
++    uint32_t default_attributes; // V3D 4.2: address of the vertex attribute defaults, 0 until needed
+     uint32_t dependencies[28], dependency_count;
+     uint32_t draws;
+     bool active;
+diff --git a/malum-metal/renderer/draw.h b/malum-metal/renderer/draw.h
+index a680034..6e99b07 100644
+--- a/malum-metal/renderer/draw.h
++++ b/malum-metal/renderer/draw.h
+@@ -50,13 +50,16 @@ static inline uint8_t *malum_indirect(MalumRenderer *ctx, uint32_t alignment, ui
+     return ctx->indirect.cpu + start;
+ }
+ 
++// Vertex positions leave the vertex shader in this many parts of a pixel.
++#define MALUM_XY_SCALE (V3D_VERSION >= 71 ? 64.f : 256.f)
++
+ static inline uint32_t malum_uniform_word(const MalumRenderer *ctx, const MalumBindings *b, uint32_t kind,
+                                           uint32_t arg) {
+     switch (kind) {
+     case MALUM_VIEWPORT_X_SCALE:
+-        return fui(64.f * malum_half_width(ctx));
++        return fui(MALUM_XY_SCALE * malum_half_width(ctx));
+     case MALUM_VIEWPORT_Y_SCALE:
+-        return fui(64.f * -malum_half_height(ctx));
++        return fui(MALUM_XY_SCALE * -malum_half_height(ctx));
+     case MALUM_VIEWPORT_Z_SCALE:
+         return fui(1.f);
+     case MALUM_VIEWPORT_Z_OFFSET:
+@@ -91,7 +94,7 @@ static inline uint32_t malum_uniforms(MalumRenderer *ctx, const MalumProgram *sh
+ static inline void malum_attributes(uint8_t *out, const MalumDraw *draw, const MalumPipeline *pipe) {
+     const MalumVertexLayout *layout = draw->layout;
+     for (unsigned i = 0; i < layout->count; i++) {
+-        const struct V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD attr = {
++        const struct MALUM_V3D(GL_SHADER_STATE_ATTRIBUTE_RECORD) attr = {
+             .type = ATTRIBUTE_FLOAT,
+             .vec_size = layout->components[i] % 4, // four floats encode as zero
+             .address = draw->vertex + layout->offset[i],
+@@ -100,8 +103,8 @@ static inline void malum_attributes(uint8_t *out, const MalumDraw *draw, const M
+             .number_of_values_read_by_vertex_shader = pipe->vertex.vattr_sizes[i],
+             .number_of_values_read_by_coordinate_shader = pipe->coordinate.vattr_sizes[i],
+         };
+-        V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_pack(NULL, out, &attr);
+-        out += V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_length;
++        MALUM_V3D(GL_SHADER_STATE_ATTRIBUTE_RECORD_pack)(NULL, out, &attr);
++        out += MALUM_V3D(GL_SHADER_STATE_ATTRIBUTE_RECORD_length);
+     }
+ }
+ 
+@@ -113,14 +116,35 @@ static inline bool malum_shader_state(MalumRenderer *ctx, const MalumDraw *draw,
+     const uint32_t fragment = malum_uniforms(ctx, fs, &draw->bindings);
+     if (!coord || !vertex || !fragment) return false;
+ 
+-    const unsigned size = V3D71_GL_SHADER_STATE_RECORD_length +
+-                          V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_length * draw->layout->count;
++#if V3D_VERSION < 71
++    // V3D 4.2 reads the components a vertex buffer does not have from a table: (0, 0, 0, 1) each.
++    if (!ctx->pass.default_attributes) {
++        float *values = (float *)malum_indirect(ctx, 32, 256, &ctx->pass.default_attributes);
++        if (!values) return false;
++        for (unsigned i = 0; i < 64; i++)
++            values[i] = i % 4 == 3;
++    }
++#endif
++    const unsigned size = MALUM_V3D(GL_SHADER_STATE_RECORD_length) +
++                          MALUM_V3D(GL_SHADER_STATE_ATTRIBUTE_RECORD_length) * draw->layout->count;
+     uint8_t *out = malum_indirect(ctx, 32, size, gpu);
+     if (!out) return false;
++#if V3D_VERSION >= 71
+     // On 7.1.10 the old implicit-varying bit inserts a primitive ID,
+     // shifting each interpolated color and texture coordinate by one.
+     _Static_assert(V3D71_GL_SHADER_STATE_RECORD_length == V3D71_GL_SHADER_STATE_RECORD_DRAW_INDEX_length,
+                    "attribute record offset");
++#define MALUM_SEGMENTS                                                                                       \
++    .coordinate_shader_input_vpm_segment_size = cs->vpm_in, .vertex_shader_input_vpm_segment_size = vs->vpm_in
++#else
++#define MALUM_SEGMENTS                                                                                       \
++    .coordinate_shader_has_separate_input_and_output_vpm_blocks = cs->vpm_in != 0,                           \
++    .coordinate_shader_input_vpm_segment_size = cs->vpm_in ? cs->vpm_in : 1,                                 \
++    .vertex_shader_has_separate_input_and_output_vpm_blocks = vs->vpm_in != 0,                               \
++    .vertex_shader_input_vpm_segment_size = vs->vpm_in ? vs->vpm_in : 1,                                     \
++    .coordinate_shader_propagate_nans = true, .vertex_shader_propagate_nans = true,                          \
++    .fragment_shader_propagate_nans = true, .address_of_default_attribute_values = ctx->pass.default_attributes
++#endif
+ #define MALUM_ENCODE_STATE(type)                                                                             \
+     do {                                                                                                     \
+         const struct type state = {                                                                          \
+@@ -139,7 +163,7 @@ static inline bool malum_shader_state(MalumRenderer *ctx, const MalumDraw *draw,
+             .coordinate_shader_uniforms_address = coord,                                                     \
+             .coordinate_shader_4_way_threadable = cs->threads == 4,                                          \
+             .coordinate_shader_start_in_final_thread_section = !!cs->single_seg,                             \
+-            .coordinate_shader_input_vpm_segment_size = cs->vpm_in,                                          \
++            MALUM_SEGMENTS,                                                                                  \
+             .coordinate_shader_output_vpm_segment_size = cs->vpm_out,                                        \
+             .min_coord_shader_input_segments_required_in_play = cs->As,                                      \
+             .min_coord_shader_output_segments_required_in_play_in_addition_to_vcm_cache_size = cs->Ve,       \
+@@ -147,19 +171,23 @@ static inline bool malum_shader_state(MalumRenderer *ctx, const MalumDraw *draw,
+             .vertex_shader_uniforms_address = vertex,                                                        \
+             .vertex_shader_4_way_threadable = vs->threads == 4,                                              \
+             .vertex_shader_start_in_final_thread_section = !!vs->single_seg,                                 \
+-            .vertex_shader_input_vpm_segment_size = vs->vpm_in,                                              \
+             .vertex_shader_output_vpm_segment_size = vs->vpm_out,                                            \
+             .min_vertex_shader_input_segments_required_in_play = vs->As,                                     \
+             .min_vertex_shader_output_segments_required_in_play_in_addition_to_vcm_cache_size = vs->Ve,      \
+         };                                                                                                   \
+         type##_pack(NULL, out, &state);                                                                      \
+     } while (0)
++#if V3D_VERSION >= 71
+     if (ctx->draw_index_record)
+         MALUM_ENCODE_STATE(V3D71_GL_SHADER_STATE_RECORD_DRAW_INDEX);
+     else
+         MALUM_ENCODE_STATE(V3D71_GL_SHADER_STATE_RECORD);
++#else
++    MALUM_ENCODE_STATE(V3D42_GL_SHADER_STATE_RECORD);
++#endif
+ #undef MALUM_ENCODE_STATE
+-    malum_attributes(out + V3D71_GL_SHADER_STATE_RECORD_length, draw, p);
++#undef MALUM_SEGMENTS
++    malum_attributes(out + MALUM_V3D(GL_SHADER_STATE_RECORD_length), draw, p);
+     return true;
+ }
+ 
+@@ -167,7 +195,10 @@ static inline void malum_raster_state(MalumCommandStream *commands, const MalumD
+     MALUM_PACKET(commands, CFG_BITS, .enable_forward_facing_primitive = true,
+                  .enable_reverse_facing_primitive = !draw->cull,
+                  .clockwise_primitives = true, // screen Y points down
+-                 .z_clipping_mode = V3D_Z_CLIP_MODE_ZERO_TO_ONE, .z_updates_enable = draw->write_depth,
++#if V3D_VERSION >= 71 // V3D 4.2 always clips to CLIPPER_Z_MIN_MAX_CLIPPING_PLANES
++                 .z_clipping_mode = V3D_Z_CLIP_MODE_ZERO_TO_ONE,
++#endif
++                 .z_updates_enable = draw->write_depth,
+                  .depth_test_function = draw->depth ? V3D_COMPARE_FUNC_LESS : V3D_COMPARE_FUNC_ALWAYS,
+                  .blend_enable = draw->blend != 0);
+     MALUM_PACKET(commands, BLEND_ENABLES, .mask = draw->blend != 0);
+diff --git a/malum-metal/renderer/packets.h b/malum-metal/renderer/packets.h
+index d4a9317..29030e1 100644
+--- a/malum-metal/renderer/packets.h
++++ b/malum-metal/renderer/packets.h
+@@ -15,7 +15,16 @@
+ #pragma push_macro("assert")
+ #undef assert
+ #define assert(condition) ((void)sizeof(condition))
++#ifndef V3D_VERSION
++#define V3D_VERSION 71
++#endif
++#if V3D_VERSION >= 71
+ #include <v3d_packet_v71_pack.h>
++#define MALUM_V3D(name) V3D71_##name
++#else // the Raspberry Pi 4's V3D 4.2
++#include <v3d_packet_v42_pack.h>
++#define MALUM_V3D(name) V3D42_##name
++#endif
+ #pragma pop_macro("assert")
+ 
+ #undef __gen_emit_reloc
+@@ -25,7 +34,7 @@
+ 
+ #define MALUM_PACKET(stream, packet, ...)                                                                    \
+     do {                                                                                                     \
+-        const struct V3D71_##packet value = {V3D71_##packet##_header, __VA_ARGS__};                          \
+-        V3D71_##packet##_pack(NULL, (stream)->cur, &value);                                                  \
+-        (stream)->cur += V3D71_##packet##_length;                                                            \
++        const struct MALUM_V3D(packet) value = {MALUM_V3D(packet##_header), __VA_ARGS__};                    \
++        MALUM_V3D(packet##_pack)(NULL, (stream)->cur, &value);                                               \
++        (stream)->cur += MALUM_V3D(packet##_length);                                                         \
+     } while (0)
+diff --git a/malum-metal/renderer/pass.h b/malum-metal/renderer/pass.h
+index db003a1..198f624 100644
+--- a/malum-metal/renderer/pass.h
++++ b/malum-metal/renderer/pass.h
+@@ -28,11 +28,18 @@ static inline void malum_clip(MalumRenderer *ctx, uint32_t x, uint32_t y, uint32
+         .clip_window_height_in_pixels = h > ctx->pass.target.height - y ? ctx->pass.target.height - y : h);
+ }
+ 
++// V3D 7.1 is told the tile size. V3D 4.2 derives it: 64x64 for one target of 32 bits.
++#if V3D_VERSION >= 71
++#define MALUM_TILES_64 .log2_tile_width = TILE_WIDTH_64_PIXELS, .log2_tile_height = TILE_HEIGHT_64_PIXELS
++#else
++#define MALUM_TILES_64                                                                                       \
++    .number_of_render_targets = 1, .maximum_bpp_of_all_render_targets = V3D_INTERNAL_BPP_32
++#endif
++
+ static inline void malum_binning(MalumRenderer *ctx) {
+     MalumCommandStream *s = &ctx->pass.binning;
+     MALUM_PACKET(s, TILE_BINNING_MODE_CFG, .width_in_pixels = ctx->pass.target.width,
+-                 .height_in_pixels = ctx->pass.target.height, .log2_tile_width = TILE_WIDTH_64_PIXELS,
+-                 .log2_tile_height = TILE_HEIGHT_64_PIXELS,
++                 .height_in_pixels = ctx->pass.target.height, MALUM_TILES_64,
+                  .tile_allocation_initial_block_size = TILE_ALLOCATION_INITIAL_BLOCK_SIZE_128B,
+                  .tile_allocation_block_size = TILE_ALLOCATION_BLOCK_SIZE_128B);
+     MALUM_PACKET(s, FLUSH_VCD_CACHE);
+@@ -43,17 +50,25 @@ static inline void malum_binning(MalumRenderer *ctx) {
+     MALUM_PACKET(s, POINT_SIZE, .point_size = 1);
+     MALUM_PACKET(s, LINE_WIDTH, .line_width = 1);
+     malum_clip(ctx, 0, 0, ctx->pass.target.width, ctx->pass.target.height);
++#if V3D_VERSION >= 71
+     MALUM_PACKET(s, CLIPPER_XY_SCALING, .viewport_half_width_in_1_64th_of_pixel = 64 * malum_half_width(ctx),
+                  .viewport_half_height_in_1_64th_of_pixel = 64 * -malum_half_height(ctx));
++#else
++    MALUM_PACKET(s, CLIPPER_XY_SCALING,
++                 .viewport_half_width_in_1_256th_of_pixel = 256 * malum_half_width(ctx),
++                 .viewport_half_height_in_1_256th_of_pixel = 256 * -malum_half_height(ctx));
++#endif
+     MALUM_PACKET(s, CLIPPER_Z_SCALE_AND_OFFSET, .viewport_z_scale_zc_to_zs = 1);
+     MALUM_PACKET(s, CLIPPER_Z_MIN_MAX_CLIPPING_PLANES, .maximum_zw = 1);
+     MALUM_PACKET(s, VIEWPORT_OFFSET, .fine_x = malum_half_width(ctx), .fine_y = malum_half_height(ctx));
+ }
+ 
+-// V3D 7.1 common target dimensions are 16 bits. Raster tile load/store
+-// packets encode a 20-bit byte stride and a 32-bit GPU address.
++// V3D 7.1 common target dimensions are 16 bits; V3D 4.2 renders to 4096 at most.
++// Raster tile load/store packets encode a 20-bit byte stride and a 32-bit GPU address.
++enum { MALUM_MAX_TARGET = V3D_VERSION >= 71 ? 65535 : 4096 };
++
+ static inline bool malum_valid_target(MalumRenderTarget t) {
+-    if (!t.address || !t.width || !t.height || t.width > 65535 || t.height > 65535 || t.pitch < 4 * t.width ||
++    if (!t.address || !t.width || !t.height || t.width > MALUM_MAX_TARGET || t.height > MALUM_MAX_TARGET || t.pitch < 4 * t.width ||
+         t.pitch >= (1u << 20) || (t.pitch & 3u))
+         return false;
+     const uint64_t last = t.address + (uint64_t)(t.height - 1) * t.pitch + 4 * t.width - 1;
+@@ -77,6 +92,15 @@ static inline bool malum_begin_pass(MalumRenderer *ctx, MalumRenderTarget target
+     return 1;
+ }
+ 
++// Depth is cleared between tiles by V3D 7.1 itself, and on V3D 4.2 only by request.
++static inline void malum_clear_tile(MalumCommandStream *s) {
++#if V3D_VERSION >= 71
++    MALUM_PACKET(s, CLEAR_RENDER_TARGETS);
++#else
++    MALUM_PACKET(s, CLEAR_TILE_BUFFERS, .clear_all_render_targets = true, .clear_z_stencil_buffer = true);
++#endif
++}
++
+ static inline uint32_t malum_tile_list(const MalumRenderer *ctx) {
+     MalumCommandStream tile = malum_stream(ctx->rendering, 0);
+     MALUM_PACKET(&tile, TILE_COORDINATES_IMPLICIT);
+@@ -96,22 +120,33 @@ static inline uint32_t malum_tile_list(const MalumRenderer *ctx) {
+                  .memory_format = V3D_MEMORY_FORMAT_RASTER,
+                  .output_image_format = V3D_OUTPUT_IMAGE_FORMAT_RGBA8, .height = ctx->pass.target.height,
+                  .height_in_ub_or_stride = ctx->pass.target.pitch, .address = ctx->pass.target.address);
+-    MALUM_PACKET(&tile, CLEAR_RENDER_TARGETS);
++    malum_clear_tile(&tile);
+     MALUM_PACKET(&tile, END_OF_TILE_MARKER);
+     MALUM_PACKET(&tile, RETURN_FROM_SUB_LIST);
+     return malum_stream_end(&tile);
+ }
+ 
+ static inline void malum_target(MalumCommandStream *s, const MalumRenderer *ctx) {
++#if V3D_VERSION >= 71
+     MALUM_PACKET(s, TILE_RENDERING_MODE_CFG_COMMON, .image_width_pixels = ctx->pass.target.width,
+-                 .image_height_pixels = ctx->pass.target.height, .log2_tile_width = TILE_WIDTH_64_PIXELS,
+-                 .log2_tile_height = TILE_HEIGHT_64_PIXELS, .number_of_render_targets = 1,
++                 .image_height_pixels = ctx->pass.target.height, MALUM_TILES_64, .number_of_render_targets = 1,
+                  .internal_depth_type = V3D_INTERNAL_TYPE_DEPTH_32F,
+                  .early_z_disable = !ctx->pass.target.depth, .depth_buffer_disable = !ctx->pass.target.depth,
+                  .early_z_test_and_update_direction = EARLY_Z_DIRECTION_LT_LE);
+     MALUM_PACKET(s, TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1, .internal_bpp = V3D_INTERNAL_BPP_32,
+                  .stride = 32, .internal_type_and_clamping = V3D_RENDER_TARGET_TYPE_CLAMP_8,
+                  .clear_color_low_bits = ctx->pass.target.clear);
++#else
++    // no draw enables the early depth test (CFG_BITS)
++    MALUM_PACKET(s, TILE_RENDERING_MODE_CFG_COMMON, .image_width_pixels = ctx->pass.target.width,
++                 .image_height_pixels = ctx->pass.target.height, MALUM_TILES_64,
++                 .internal_depth_type = V3D_INTERNAL_TYPE_DEPTH_32F, .early_z_disable = true);
++    MALUM_PACKET(s, TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART1,
++                 .clear_color_low_32_bits = ctx->pass.target.clear);
++    MALUM_PACKET(s, TILE_RENDERING_MODE_CFG_COLOR, .render_target_0_internal_bpp = V3D_INTERNAL_BPP_32,
++                 .render_target_0_internal_type = V3D_INTERNAL_TYPE_8,
++                 .render_target_0_clamp = V3D_RENDER_TARGET_CLAMP_NONE);
++#endif
+     MALUM_PACKET(s, TILE_RENDERING_MODE_CFG_ZS_CLEAR_VALUES, .z_clear_value = 1);
+     MALUM_PACKET(s, TILE_LIST_INITIAL_BLOCK_SIZE,
+                  .size_of_first_block_in_chained_tile_lists = TILE_ALLOCATION_BLOCK_SIZE_128B,
+@@ -123,7 +158,7 @@ static inline void malum_prime_tile(MalumCommandStream *s, bool clear) {
+     MALUM_PACKET(s, TILE_COORDINATES);
+     MALUM_PACKET(s, END_OF_LOADS);
+     MALUM_PACKET(s, STORE_TILE_BUFFER_GENERAL, .buffer_to_store = NONE);
+-    if (clear) MALUM_PACKET(s, CLEAR_RENDER_TARGETS);
++    if (clear) malum_clear_tile(s);
+     MALUM_PACKET(s, END_OF_TILE_MARKER);
+ }
+ 
+diff --git a/malum-metal/renderer/resources.h b/malum-metal/renderer/resources.h
+index aa95a02..d35eff7 100644
+--- a/malum-metal/renderer/resources.h
++++ b/malum-metal/renderer/resources.h
+@@ -62,9 +62,9 @@ static inline bool malum_upload_programs(MalumGpuBuffer buffer) {
+ 
+ static inline bool malum_initialize(MalumRenderer *ctx, mach_port_t connection, const MalumGpuInfo *info) {
+     *ctx = (MalumRenderer){.conn = connection};
+-    if (!connection || info->ver != 71 || !info->iprev) return false;
++    if (!connection || info->ver != V3D_VERSION || !info->iprev) return false;
+     // Match Mesa's v3d_device_has_draw_index for the V3D 7.1 family.
+-    ctx->draw_index_record = info->iprev >= 10;
++    ctx->draw_index_record = V3D_VERSION >= 71 && info->iprev >= 10;
+     const struct {
+         MalumGpuBuffer *buffer;
+         unsigned kib;
+diff --git a/malum-metal/renderer/texture.h b/malum-metal/renderer/texture.h
+index 300edf0..547df02 100644
+--- a/malum-metal/renderer/texture.h
++++ b/malum-metal/renderer/texture.h
+@@ -56,6 +56,7 @@ static inline MalumSurface malum_surface(MalumTexture t) {
+ 
+ static inline MalumTfuJob malum_transfer(MalumTexture t, uint32_t source, uint32_t destination,
+                                          uint32_t pitch) {
++#if V3D_VERSION >= 71
+     const uint32_t format = t.xor_rows ? V3D71_TFU_IOC_FORMAT_UIF_XOR : V3D71_TFU_IOC_FORMAT_UIF_NO_XOR;
+     return (MalumTfuJob){
+         .iia = source,
+@@ -67,6 +68,19 @@ static inline MalumTfuJob malum_transfer(MalumTexture t, uint32_t source, uint32
+         .ioc = (t.rows << V3D71_TFU_IOC_STRIDE_SHIFT) | (format << V3D71_TFU_IOC_FORMAT_SHIFT) |
+                ((t.last_level & 15) << V3D71_TFU_IOC_NUMMM_SHIFT),
+     };
++#else
++    // The layout is part of the address, and the image has no rows beyond its own (OPAD is 0).
++    const uint32_t format = t.xor_rows ? V3D33_TFU_IOA_FORMAT_UIF_XOR : V3D33_TFU_IOA_FORMAT_UIF_NO_XOR;
++    return (MalumTfuJob){
++        .iia = source,
++        .ioa = destination | (format << V3D33_TFU_IOA_FORMAT_SHIFT),
++        .iis = pitch & 0xffff,
++        .ios = (t.height << 16) | (t.width & 0xffff),
++        .icfg = (V3D33_TFU_ICFG_FORMAT_RASTER << V3D33_TFU_ICFG_FORMAT_SHIFT) |
++                (TEXTURE_DATA_FORMAT_RGBA8 << V3D33_TFU_ICFG_TTYPE_SHIFT) |
++                ((t.last_level & 15) << V3D33_TFU_ICFG_NUMMM_SHIFT),
++    };
++#endif
+ }
+ 
+ static inline bool malum_upload_texture(mach_port_t connection, MalumTexture t, uint32_t source,
+@@ -86,7 +100,7 @@ static inline bool malum_sampler(MalumRenderer *ctx, MalumTexture t, uint32_t so
+     uint8_t *pair = malum_indirect(ctx, 32, 64, &address);
+     if (!pair) return false;
+ 
+-    const struct V3D71_TEXTURE_SHADER_STATE texture = {
++    const struct MALUM_V3D(TEXTURE_SHADER_STATE) texture = {
+         .texture_type = TEXTURE_DATA_FORMAT_RGBA8,
+         .texture_base_pointer = source,
+         .image_width = t.width,
+@@ -96,13 +110,18 @@ static inline bool malum_sampler(MalumRenderer *ctx, MalumTexture t, uint32_t so
+         .max_level = t.last_level,
+         .level_0_is_strictly_uif = true,
+         .level_0_xor_enable = t.xor_rows,
+-        .r_b_swap = bgra,
+         .swizzle_a = SWIZZLE_ALPHA,
+-        .swizzle_r = SWIZZLE_RED,
+         .swizzle_g = SWIZZLE_GREEN,
++#if V3D_VERSION >= 71
++        .r_b_swap = bgra,
++        .swizzle_r = SWIZZLE_RED,
+         .swizzle_b = SWIZZLE_BLUE,
++#else
++        .swizzle_r = bgra ? SWIZZLE_BLUE : SWIZZLE_RED,
++        .swizzle_b = bgra ? SWIZZLE_RED : SWIZZLE_BLUE,
++#endif
+     };
+-    const struct V3D71_SAMPLER_STATE sampler = {
++    const struct MALUM_V3D(SAMPLER_STATE) sampler = {
+         .wrap_r = V3D_WRAP_MODE_CLAMP,
+         .wrap_s = clamp ? V3D_WRAP_MODE_CLAMP : V3D_WRAP_MODE_REPEAT,
+         .wrap_t = clamp ? V3D_WRAP_MODE_CLAMP : V3D_WRAP_MODE_REPEAT,
+@@ -113,8 +132,8 @@ static inline bool malum_sampler(MalumRenderer *ctx, MalumTexture t, uint32_t so
+         .anisotropy_enable = linear && t.last_level,
+         .maximum_anisotropy = 3,
+     };
+-    V3D71_TEXTURE_SHADER_STATE_pack(NULL, pair, &texture);
+-    V3D71_SAMPLER_STATE_pack(NULL, pair + 32, &sampler);
++    MALUM_V3D(TEXTURE_SHADER_STATE_pack)(NULL, pair, &texture);
++    MALUM_V3D(SAMPLER_STATE_pack)(NULL, pair + 32, &sampler);
+     *image = address;
+     *filter = address + 32;
+     return true;
+diff --git a/malum-metal/shaders/compile.cpp b/malum-metal/shaders/compile.cpp
+index a51cf51..fc6b6e3 100644
+--- a/malum-metal/shaders/compile.cpp
++++ b/malum-metal/shaders/compile.cpp
+@@ -179,12 +179,23 @@ int main() {
+         {"mesh_sampler", "p3d_tmu", "p3d_tmu", Surface::Sampler, true},
+     };
+     v3d_device_info device{};
+-    device.ver = 71;
++    device.ver = V3D_VERSION;
++#if V3D_VERSION == 42
++    // BCM2711 (Raspberry Pi 4): V3D 4.2.14, two slices of four QPUs
++    device.rev = 14;
++    device.qpu_count = 8;
++    device.vpm_size = 65536;
++    device.has_accumulators = true;
++    device.clipper_xy_granularity = 256;
++    device.cle_readahead = 256;
++#else
+     device.rev = device.compat_rev = 7;
+     device.qpu_count = 16;
+     device.vpm_size = 16384;
+     device.clipper_xy_granularity = 64;
+     device.cle_readahead = 1024;
++#endif
++    device.page_size = 16384;
+     glsl_type_singleton_init_or_ref();
+     const auto *compiler = v3d_compiler_init(&device, 4);
+     if (!compiler) return 1;
+diff --git a/malum-metal/shaders/link.py b/malum-metal/shaders/link.py
+index dfe1b40..57a70d4 100644
+--- a/malum-metal/shaders/link.py
++++ b/malum-metal/shaders/link.py
+@@ -17,9 +17,10 @@ def digest(record):
+     return hashlib.sha256(data.encode()).hexdigest()
+ 
+ 
+-def manifest():
++def manifest(version=71):
+     pins = {}
+-    for line in (ROOT / "programs.sha256").read_text().splitlines():
++    name = "programs.sha256" if version == 71 else f"programs{version}.sha256"
++    for line in (ROOT / name).read_text().splitlines():
+         checksum, name = line.split()
+         if name in pins or not name.isidentifier():
+             raise ValueError(f"invalid shader name in manifest: {name}")
+@@ -122,8 +123,8 @@ def header(image):
+         yield f"static const MalumProgram malum_{name} = {descriptor(stages['compute'])};"
+ 
+ 
+-def main(compiler, output):
+-    pins = manifest()
++def main(compiler, output, version=71):
++    pins = manifest(int(version))
+     run = subprocess.run([compiler], stdout=subprocess.PIPE, text=True, check=True)
+     image = link(map(json.loads, run.stdout.splitlines()), pins)
+     result = "\n".join(header(image)) + "\n"
+diff --git a/malum-metal/shaders/programs42.sha256 b/malum-metal/shaders/programs42.sha256
+new file mode 100644
+index 0000000..db98cd8
+--- /dev/null
++++ b/malum-metal/shaders/programs42.sha256
+@@ -0,0 +1,29 @@
++5c39428c6eed191fa69252883d04ad20d36bfd70c2c19620c1d9e5185208ef2b  p2d_solid_cs
++e5d431fa031786546a1d5728334bab35ada99a47091cb33771123ab0fd8054e7  p2d_solid_vs
++a3faf99ddba52613f4455d11622d8ee33445eb073cbac243aea1549de66f28e6  p2d_solid_fs
++5c39428c6eed191fa69252883d04ad20d36bfd70c2c19620c1d9e5185208ef2b  p2d_tex_cs
++435405dc0e5e35414adede19cca734fa514bfa48865d8cb7618b8868a241d9f7  p2d_tex_vs
++e8270168fcd37b93406763415b8ff8d0a50f6c15ce2bad5872aee758c1d62a65  p2d_tex_bgra_fs
++5c39428c6eed191fa69252883d04ad20d36bfd70c2c19620c1d9e5185208ef2b  p2d_r16f_cs
++435405dc0e5e35414adede19cca734fa514bfa48865d8cb7618b8868a241d9f7  p2d_r16f_vs
++d54b3c36a10b4382f6d4e6018c19c7589ec8b640faf81e6bfc1189b9670a9c70  p2d_tex_rgba16f_fs
++5c39428c6eed191fa69252883d04ad20d36bfd70c2c19620c1d9e5185208ef2b  p2d_xr10_cs
++435405dc0e5e35414adede19cca734fa514bfa48865d8cb7618b8868a241d9f7  p2d_xr10_vs
++72ff9e368ff1c8684584247d423b5fae5fc60bf3e42c7da9b9d0f7854b6c7e7e  p2d_tex_xr10_2p_fs
++5c39428c6eed191fa69252883d04ad20d36bfd70c2c19620c1d9e5185208ef2b  p2d_a8_cs
++435405dc0e5e35414adede19cca734fa514bfa48865d8cb7618b8868a241d9f7  p2d_a8_vs
++5a484938c81122630a4c9030b13ee4466c6e4b4e77d500cdb1aa4fc443a33db4  p2d_tex_a8_fs
++5c39428c6eed191fa69252883d04ad20d36bfd70c2c19620c1d9e5185208ef2b  p2d_tmu_cs
++435405dc0e5e35414adede19cca734fa514bfa48865d8cb7618b8868a241d9f7  p2d_tmu_vs
++d6b756ec375ae61df762cd57088756b1715fc746fdbd80c544d76c1a34566dd7  p2d_tmu_fs
++a17d3e704b76372e3837620beb0663e677aadaef2a8f9ce743bd6e239ab7b2ff  p3d_lit_cs
++37836ac620f943cbe256e85f5c337efbce569dac4d3966f98382caaf2a316578  p3d_lit_vs
++4334c3419f83e63886024ea9465db77d9285ea91cca464fc9c81e3ed923fff7d  p3d_lit_fs
++a17d3e704b76372e3837620beb0663e677aadaef2a8f9ce743bd6e239ab7b2ff  p3d_tex_cs
++37836ac620f943cbe256e85f5c337efbce569dac4d3966f98382caaf2a316578  p3d_tex_vs
++1fd422e07804cf87a19e0c5de2e627ccdb65baf337c20836d92fd75fde8315d3  p3d_tex_fs
++a17d3e704b76372e3837620beb0663e677aadaef2a8f9ce743bd6e239ab7b2ff  p3d_tmu_cs
++37836ac620f943cbe256e85f5c337efbce569dac4d3966f98382caaf2a316578  p3d_tmu_vs
++4a6aa50437f2da330ee186a21b287533ad911dfa492610ed803c4edd101c0f7e  p3d_tmu_fs
++b952e4a0849995c69fb5f0d027f817e10616b79605ce04f2967f6c4b26c6deb6  cs_saxpy_f32
++8d40ce73a63b22c423092e9bba6775de666880c15c511dce0fbdb0f6d59c1def  cs_fill_u32
+diff --git a/malum-metal/shaders/recipes.hpp b/malum-metal/shaders/recipes.hpp
+index e94ba2b..86151da 100644
+--- a/malum-metal/shaders/recipes.hpp
++++ b/malum-metal/shaders/recipes.hpp
+@@ -17,7 +17,7 @@ struct Stage {
+     unsigned reads = 0, writes = 0;
+ 
+     Stage(mesa_shader_stage stage, const char *name, unsigned constants = 0, unsigned buffers = 0)
+-        : ir(nir_builder_init_simple_shader(stage, &malum_v3d71_options, "%s", name)) {
++        : ir(nir_builder_init_simple_shader(stage, &malum_v3d_options, "%s", name)) {
+         ir.shader->info.num_ubos = constants;
+         ir.shader->info.num_ssbos = buffers;
+     }
+diff --git a/malum-metal/v3d/iokit_probe.h b/malum-metal/v3d/iokit_probe.h
+index c770fda..60cf4ee 100644
+--- a/malum-metal/v3d/iokit_probe.h
++++ b/malum-metal/v3d/iokit_probe.h
+@@ -1,12 +1,16 @@
+ #pragma once
+ #include "../../malum-kext/v3d_jobs.h"
+ 
++#ifndef V3D_VERSION
++#define V3D_VERSION 71
++#endif
++
+ // Both generations publish MalumV3DAccelerator. Only the queued driver returns
+ // all six counters and uses a framebuffer generation in selector 9.
+ static inline int malum_probe_gpu(mach_port_t connection, MalumGpuInfo *info) {
+     size_t size = sizeof(*info);
+     if (IOConnectCallStructMethod(connection, MALUM_GPU_INFO, NULL, 0, info, &size) != KERN_SUCCESS ||
+-        size != sizeof(*info) || info->ver != 71 || !info->iprev || !info->total_qpus)
++        size != sizeof(*info) || info->ver != V3D_VERSION || !info->iprev || !info->total_qpus)
+         return 0;
+     uint64_t stats[MALUM_QUEUE_WORDS];
+     uint32_t count = MALUM_QUEUE_WORDS;
+diff --git a/malum-metal/v3d/mfv3d.h b/malum-metal/v3d/mfv3d.h
+index c9b48aa..b34590f 100644
+--- a/malum-metal/v3d/mfv3d.h
++++ b/malum-metal/v3d/mfv3d.h
+@@ -538,6 +538,11 @@ struct mf_job {
+     float clear_color[4];
+     uint32_t width, height;
+     uint32_t tile_w, tile_h, draw_tiles_x, draw_tiles_y;
++    /* what tile_w x tile_h was chosen for: targets, largest internal bpp, 4x (V3D 4.2 is told these) */
++    uint32_t tile_rts, tile_bpp;
++    bool tile_ms;
++    bool has_defaults; /* V3D 4.2: the default attribute values are in 'indirect', at defaults_at */
++    uint32_t defaults_at;
+     uint32_t draw_count;
+     bool failed;
+     bool pooled; /* per-job BOs belong to a struct mf_job_pool */
+diff --git a/malum-metal/v3d/mfv3d_device.c b/malum-metal/v3d/mfv3d_device.c
+index 2cd14ff..75477c9 100644
+--- a/malum-metal/v3d/mfv3d_device.c
++++ b/malum-metal/v3d/mfv3d_device.c
+@@ -51,12 +51,12 @@ bool mf_device_init(struct mf_device *dev, const struct mf_backend_ops *ops, voi
+     g_init_dev = dev;
+     bool ok = v3d_get_device_info(-1, dev->devinfo, mf_devinfo_ioctl);
+     g_init_dev = NULL;
+-    if (!ok || dev->devinfo->ver != 71) {
++    if (!ok || dev->devinfo->ver != V3D_VERSION) {
+         free(dev->devinfo);
+         dev->devinfo = NULL;
+         return false;
+     }
+-    dev->has_draw_index_record = v3d_device_has_draw_index(dev->devinfo);
++    dev->has_draw_index_record = dev->devinfo->ver >= 71 && v3d_device_has_draw_index(dev->devinfo);
+ 
+     glsl_type_singleton_init_or_ref();
+     /* No inline uniform buffers: Metal constant buffers are real UBOs. */
+diff --git a/malum-metal/v3d/mfv3d_job.c b/malum-metal/v3d/mfv3d_job.c
+index a09ab38..4a48566 100644
+--- a/malum-metal/v3d/mfv3d_job.c
++++ b/malum-metal/v3d/mfv3d_job.c
+@@ -4,7 +4,7 @@
+  *
+  * The packet sequences follow Mesa (MIT): src/gallium/drivers/v3d/v3dx_rcl.c,
+  * v3dx_draw.c, v3dx_job.c and src/broadcom/vulkan/v3dvx_cmd_buffer.c, with
+- * the V3D 7.1 branches only. One color render target, no depth, no MSAA in
++ * the V3D 7.1 branches, or with V3D_VERSION 42 (Raspberry Pi 4) the V3D 4.2 ones. One color render target, no depth, no MSAA in
+  * stage 1. */
+ #include "mfv3d_cl.h"
+ #include "grid.h"
+@@ -544,7 +544,7 @@ bool mf_tfu_raster_to_uif(struct mf_device *dev, const struct mf_surface *src, c
+     }
+     if (format_cpp(dst->format) != cpp || src->stride % cpp) return false;
+     memset(tfu, 0, sizeof(*tfu));
+-    /* v3dvx_meta_common.c: v3dX(meta_emit_tfu_job), V3D 7.1 branch */
++    /* v3dvx_meta_common.c: v3dX(meta_emit_tfu_job) */
+     tfu->ios = (storage_extent(dst->height, dst->format) << 16) | storage_extent(dst->width, dst->format);
+     tfu->bo_handles[0] = dst->bo->handle;
+     tfu->bo_handles[1] = src->bo != dst->bo ? src->bo->handle : 0;
+@@ -583,6 +583,7 @@ bool mf_tfu_raster_to_uif(struct mf_device *dev, const struct mf_surface *src, c
+         if (sb || skb) mf_perf_record_sync(0, sb, skb, 0, 0);
+     }
+     tfu->iia = src->bo->offset + src->offset;
++#if V3D_VERSION >= 71
+     tfu->icfg = (V3D71_TFU_ICFG_FORMAT_RASTER << V3D71_TFU_ICFG_IFORMAT_SHIFT) |
+                 (otype << V3D71_TFU_ICFG_OTYPE_SHIFT);
+     tfu->ioa = dst->bo->offset + dst->offset;
+@@ -591,6 +592,20 @@ bool mf_tfu_raster_to_uif(struct mf_device *dev, const struct mf_surface *src, c
+         << V3D71_TFU_IOC_FORMAT_SHIFT;
+     /* padded height in UIF blocks */
+     tfu->v71_ioc |= dst->padded_height_ub << V3D71_TFU_IOC_STRIDE_SHIFT;
++#else
++    /* no output configuration register: the layout is in the output address, and the padding of a UIF
++     * image (UIF blocks beyond the image's own height) in the input configuration */
++    if (dst->tiling == MF_TILING_RASTER) return false;
++    tfu->icfg = (V3D33_TFU_ICFG_FORMAT_RASTER << V3D33_TFU_ICFG_FORMAT_SHIFT) |
++                (otype << V3D33_TFU_ICFG_TTYPE_SHIFT);
++    tfu->ioa = dst->bo->offset + dst->offset;
++    tfu->ioa |= (uint32_t)(V3D33_TFU_IOA_FORMAT_LINEARTILE + (mesa_tiling(dst->tiling) - V3D_TILING_LINEARTILE))
++                << V3D33_TFU_IOA_FORMAT_SHIFT;
++    if (dst->tiling == MF_TILING_UIF_NO_XOR || dst->tiling == MF_TILING_UIF_XOR) {
++        const uint32_t block_h = 2 * v3d_utile_height(cpp), rows = storage_extent(dst->height, dst->format);
++        tfu->icfg |= (dst->padded_height_ub - DIV_ROUND_UP_U(rows, block_h)) << V3D33_TFU_ICFG_OPAD_SHIFT;
++    }
++#endif
+     tfu->iis = src->stride / cpp;
+     return true;
+ }
+@@ -722,6 +737,20 @@ bool mf_job_has_room(const struct mf_job *job, uint32_t bcl_bytes, uint32_t indi
+            mf_cl_offset(&job->indirect) + indirect_bytes < job->indirect.size;
+ }
+ 
++static void set_tile_size(const struct mf_job *job, struct mf_packet_struct(TILE_BINNING_MODE_CFG) * cfg) {
++    cfg->width_in_pixels = job->width;
++    cfg->height_in_pixels = job->height;
++#if V3D_VERSION >= 71
++    cfg->log2_tile_width = log2_tile_size(job->tile_w);
++    cfg->log2_tile_height = log2_tile_size(job->tile_h);
++#else
++    /* V3D 4.2 works the tile size out from these, as v3d_choose_tile_size does */
++    cfg->number_of_render_targets = job->tile_rts;
++    cfg->maximum_bpp_of_all_render_targets = job->tile_bpp;
++    cfg->multisample_mode_4x = job->tile_ms;
++#endif
++}
++
+ /* tile_cfg (general passes): { render targets, max internal bpp, total bytes per pixel, 4x MSAA } */
+ static bool job_begin_cfg(struct mf_device *dev, struct mf_job *job, struct mf_job_pool *job_pool_arg,
+                           const struct mf_surface *color, const struct mf_surface *color1,
+@@ -756,6 +785,9 @@ static bool job_begin_cfg(struct mf_device *dev, struct mf_job *job, struct mf_j
+                              &job->tile_w, &job->tile_h);
+     else
+         v3d_choose_tile_size(dev->devinfo, nrt, max_bpp, total_bpp, false, false, &job->tile_w, &job->tile_h);
++    job->tile_rts = tile_cfg ? tile_cfg[0] : nrt;
++    job->tile_bpp = tile_cfg ? tile_cfg[1] : max_bpp;
++    job->tile_ms = tile_cfg && tile_cfg[3];
+     job->draw_tiles_x = DIV_ROUND_UP_U(job->width, job->tile_w);
+     job->draw_tiles_y = DIV_ROUND_UP_U(job->height, job->tile_h);
+ 
+@@ -817,10 +849,7 @@ static bool job_begin_cfg(struct mf_device *dev, struct mf_job *job, struct mf_j
+     }
+     job->bin_cfg_at = mf_cl_offset(&job->bcl);
+     mf_cl_emit(&job->bcl, TILE_BINNING_MODE_CFG, cfg) {
+-        cfg.width_in_pixels = job->width;
+-        cfg.height_in_pixels = job->height;
+-        cfg.log2_tile_width = log2_tile_size(job->tile_w);
+-        cfg.log2_tile_height = log2_tile_size(job->tile_h);
++        set_tile_size(job, &cfg);
+     }
+     /* There's definitely nothing in the VCD cache we want. */
+     mf_cl_emit(&job->bcl, FLUSH_VCD_CACHE, bin);
+@@ -1053,6 +1082,12 @@ static bool write_uniforms(struct draw_ctx *dc, const struct mf_shader *sh, stru
+ /* ------------------------------------------------------------------------ */
+ 
+ /* v3dvx_image.c: pack_texture_shader_state_helper(), V3D 7.1 branch */
++#if V3D_VERSION < 71
++static uint32_t swizzle_swap_rb(uint32_t v) {
++    return v == SWIZZLE_RED ? SWIZZLE_BLUE : v == SWIZZLE_BLUE ? SWIZZLE_RED : v;
++}
++#endif
++
+ static void pack_texture_state(struct mf_cl *cl, const struct mf_texture_binding *tb) {
+     const struct mf_surface *s = tb->surface;
+     const uint32_t base = s->bo->offset + s->offset;
+@@ -1149,16 +1184,26 @@ static void pack_texture_state(struct mf_cl *cl, const struct mf_texture_binding
+         tex.image_width = s->width;
+         tex.image_height = s->height;
+         tex.texture_base_pointer = mf_addr(s->bo, s->offset);
+-        tex.transfer_func = (s->format == MF_FORMAT_RGBA8_SRGB || s->format == MF_FORMAT_BGRA8_SRGB ||
+-                             s->format == MF_FORMAT_ASTC_8X8_SRGB)
+-                                ? TRANSFER_FUNC_SRGB
+-                                : TRANSFER_FUNC_NONE;
++        const bool srgb = s->format == MF_FORMAT_RGBA8_SRGB || s->format == MF_FORMAT_BGRA8_SRGB ||
++                          s->format == MF_FORMAT_ASTC_8X8_SRGB;
++#if V3D_VERSION >= 71
++        tex.transfer_func = srgb ? TRANSFER_FUNC_SRGB : TRANSFER_FUNC_NONE;
+         tex.reverse = false;
+         tex.r_b_swap = swap_rb(s->format);
+         tex.chroma_offset_x = 1;
+         tex.chroma_offset_y = 1;
+         tex.texture_base_pointer_cb = base >> 6;
+         tex.texture_base_pointer_cr = base >> 6;
++#else
++        tex.srgb = srgb;
++        /* no red/blue exchange in the texture unit: the swizzles take the other channel instead */
++        if (swap_rb(s->format)) {
++            tex.swizzle_r = swizzle_swap_rb(tex.swizzle_r);
++            tex.swizzle_g = swizzle_swap_rb(tex.swizzle_g);
++            tex.swizzle_b = swizzle_swap_rb(tex.swizzle_b);
++            tex.swizzle_a = swizzle_swap_rb(tex.swizzle_a);
++        }
++#endif
+     }
+ }
+ 
+@@ -1210,6 +1255,44 @@ static void emit_texture_state(struct draw_ctx *dc, uint32_t unit) {
+     mf_job_add_bo(dc->job, s->bo);
+ }
+ 
++/* V3D 7.1 takes an input segment size of 0 for input and output in the same VPM segments, V3D 4.2 has a
++ * flag for it. 4.2 also has to be told to keep NaNs (7.1 always does). */
++#if V3D_VERSION >= 71
++#define SET_INPUT_SEGMENTS(rec, c, v)                                                                        \
++    do {                                                                                                     \
++        rec.coordinate_shader_input_vpm_segment_size = (c)->vpm_input_size;                                  \
++        rec.vertex_shader_input_vpm_segment_size = (v)->vpm_input_size;                                      \
++    } while (0)
++#else
++#define SET_INPUT_SEGMENTS(rec, c, v)                                                                        \
++    do {                                                                                                     \
++        rec.coordinate_shader_has_separate_input_and_output_vpm_blocks = (c)->separate_segments;             \
++        rec.vertex_shader_has_separate_input_and_output_vpm_blocks = (v)->separate_segments;                 \
++        rec.coordinate_shader_input_vpm_segment_size = (c)->separate_segments ? (c)->vpm_input_size : 1;     \
++        rec.vertex_shader_input_vpm_segment_size = (v)->separate_segments ? (v)->vpm_input_size : 1;         \
++        rec.coordinate_shader_propagate_nans = true;                                                         \
++        rec.vertex_shader_propagate_nans = true;                                                             \
++        rec.fragment_shader_propagate_nans = true;                                                           \
++    } while (0)
++
++/* V3D 4.2 fills the attribute components memory does not have from a table: (0, 0, 0, 1) for each. The
++ * layout is Mesa's (v3dvx_pipeline.c create_default_attribute_values), once per job. */
++static struct mf_addr default_attributes(struct mf_job *job) {
++    struct mf_cl *ind = &job->indirect;
++    if (!job->has_defaults) {
++        static const float one = 1.0f;
++        uint32_t word;
++        memcpy(&word, &one, 4);
++        mf_cl_align(ind, 32);
++        job->defaults_at = mf_cl_offset(ind);
++        job->has_defaults = true;
++        for (int i = 0; i < 16 * 4; i++)
++            mf_cl_u32(ind, i % 4 == 3 ? word : 0);
++    }
++    return mf_addr(ind->bo, job->defaults_at);
++}
++#endif
++
+ /* Fields shared by GL_SHADER_STATE_RECORD and its 7.1.10+ DRAW_INDEX twin. */
+ #define FILL_SHADER_RECORD(rec, p, csu, vsu, fsu)                                                            \
+     do {                                                                                                     \
+@@ -1237,8 +1320,7 @@ static void emit_texture_state(struct draw_ctx *dc, uint32_t unit) {
+         rec.coordinate_shader_code_address = mf_addr((p)->cs.bo, (p)->cs.code_offset);                       \
+         rec.vertex_shader_code_address = mf_addr((p)->vs.bo, (p)->vs.code_offset);                           \
+         rec.fragment_shader_code_address = mf_addr((p)->fs.bo, (p)->fs.code_offset);                         \
+-        rec.coordinate_shader_input_vpm_segment_size = _cs->vpm_input_size;                                  \
+-        rec.vertex_shader_input_vpm_segment_size = _vs->vpm_input_size;                                      \
++        SET_INPUT_SEGMENTS(rec, _cs, _vs);                                                                   \
+         rec.coordinate_shader_output_vpm_segment_size = _cs->vpm_output_size;                                \
+         rec.vertex_shader_output_vpm_segment_size = _vs->vpm_output_size;                                    \
+         rec.coordinate_shader_uniforms_address = csu;                                                        \
+@@ -1263,7 +1345,7 @@ static void emit_texture_state(struct draw_ctx *dc, uint32_t unit) {
+         rec.base_instance_id_read_by_vertex_shader = _vs->uses_biid;                                         \
+     } while (0)
+ 
+-static enum V3D71_Primitive hw_prim_mode(uint8_t p) {
++static enum V3DX(Primitive) hw_prim_mode(uint8_t p) {
+     switch (p) {
+     case MF_PRIM_TRIANGLE_STRIP:
+         return V3D_PRIM_TRIANGLE_STRIP;
+@@ -1280,8 +1362,8 @@ static enum V3D71_Primitive hw_prim_mode(uint8_t p) {
+     }
+ }
+ 
+-static void emit_flat_cb(struct mf_cl *bcl, int off, uint32_t v, enum V3D71_Varying_Flags_Action lo,
+-                         enum V3D71_Varying_Flags_Action hi) {
++static void emit_flat_cb(struct mf_cl *bcl, int off, uint32_t v, enum V3DX(Varying_Flags_Action) lo,
++                         enum V3DX(Varying_Flags_Action) hi) {
+     mf_cl_emit(bcl, FLAT_SHADE_FLAGS, f) {
+         f.varying_offset_v0 = off;
+         f.flat_shade_flags_for_varyings_v024 = v;
+@@ -1290,8 +1372,8 @@ static void emit_flat_cb(struct mf_cl *bcl, int off, uint32_t v, enum V3D71_Vary
+     }
+ }
+ 
+-static void emit_nopersp_cb(struct mf_cl *bcl, int off, uint32_t v, enum V3D71_Varying_Flags_Action lo,
+-                            enum V3D71_Varying_Flags_Action hi) {
++static void emit_nopersp_cb(struct mf_cl *bcl, int off, uint32_t v, enum V3DX(Varying_Flags_Action) lo,
++                            enum V3DX(Varying_Flags_Action) hi) {
+     mf_cl_emit(bcl, NON_PERSPECTIVE_FLAGS, f) {
+         f.varying_offset_v0 = off;
+         f.non_perspective_flags_for_varyings_v024 = v;
+@@ -1300,8 +1382,8 @@ static void emit_nopersp_cb(struct mf_cl *bcl, int off, uint32_t v, enum V3D71_V
+     }
+ }
+ 
+-static void emit_centroid_cb(struct mf_cl *bcl, int off, uint32_t v, enum V3D71_Varying_Flags_Action lo,
+-                             enum V3D71_Varying_Flags_Action hi) {
++static void emit_centroid_cb(struct mf_cl *bcl, int off, uint32_t v, enum V3DX(Varying_Flags_Action) lo,
++                             enum V3DX(Varying_Flags_Action) hi) {
+     mf_cl_emit(bcl, CENTROID_FLAGS, f) {
+         f.varying_offset_v0 = off;
+         f.centroid_flags_for_varyings_v024 = v;
+@@ -1311,8 +1393,8 @@ static void emit_centroid_cb(struct mf_cl *bcl, int off, uint32_t v, enum V3D71_
+ }
+ 
+ static bool emit_var_flags(struct mf_cl *bcl, uint32_t n, const uint32_t *flags,
+-                           void (*cb)(struct mf_cl *, int, uint32_t, enum V3D71_Varying_Flags_Action,
+-                                      enum V3D71_Varying_Flags_Action)) {
++                           void (*cb)(struct mf_cl *, int, uint32_t, enum V3DX(Varying_Flags_Action),
++                                      enum V3DX(Varying_Flags_Action))) {
+     bool any = false;
+     for (uint32_t i = 0; i < n; i++) {
+         if (!flags[i]) continue;
+@@ -1398,6 +1480,10 @@ bool mf_job_draw(struct mf_job *job, const struct mf_draw *draw) {
+     dc.vp_translate[0] = draw->vp_x + draw->vp_w * 0.5f;
+     dc.vp_translate[1] = draw->vp_y + draw->vp_h * 0.5f;
+     dc.vp_translate[2] = zmin;
++#if V3D_VERSION < 71
++    /* a smaller scale does not clip correctly (v3dvx_cmd_buffer.c viewport_compute_xform) */
++    if (fabsf(dc.vp_scale[2]) < 0.0005f) dc.vp_scale[2] = dc.vp_scale[2] < 0 ? -0.0005f : 0.0005f;
++#endif
+ 
+     for (uint32_t t = 0; t < draw->num_textures; t++)
+         emit_texture_state(&dc, t);
+@@ -1413,6 +1499,9 @@ bool mf_job_draw(struct mf_job *job, const struct mf_draw *draw) {
+     * starts with the geometry shader's record and parameters (v3dvx_cmd_buffer.c
+     * cmd_buffer_emit_gl_shader_state: GL_SHADER_STATE_INCLUDING_GS points at them) */
+     struct mf_cl *ind = &job->indirect;
++#if V3D_VERSION < 71
++    const struct mf_addr defaults = default_attributes(job); /* before the record: both are in 'ind' */
++#endif
+     mf_cl_align(ind, 32);
+     struct mf_addr rec_addr = mf_cl_address(ind);
+     if (p->has_gs) {
+@@ -1429,6 +1518,10 @@ bool mf_job_draw(struct mf_job *job, const struct mf_draw *draw) {
+             g.geometry_render_mode_shader_4_way_threadable = grd->base.threads == 4;
+             g.geometry_render_mode_shader_start_in_final_thread_section = grd->base.single_seg;
+             g.geometry_render_mode_shader_uniforms_address = gsu;
++#if V3D_VERSION < 71
++            g.geometry_bin_mode_shader_propagate_nans = true;
++            g.geometry_render_mode_shader_propagate_nans = true;
++#endif
+         }
+         mf_cl_emit_struct(ind, TESSELLATION_GEOMETRY_COMMON_PARAMS, c) {
+             c.tessellation_type = TESSELLATION_TYPE_TRIANGLE;
+@@ -1468,13 +1561,19 @@ bool mf_job_draw(struct mf_job *job, const struct mf_draw *draw) {
+             }
+         }
+     }
++#if V3D_VERSION >= 71
+     if (job->dev->has_draw_index_record) {
+         mf_cl_emit_struct(ind, GL_SHADER_STATE_RECORD_DRAW_INDEX, rec) {
+             FILL_SHADER_RECORD(rec, p, csu, vsu, fsu);
+         }
+-    } else {
++    } else
++#endif
++    {
+         mf_cl_emit_struct(ind, GL_SHADER_STATE_RECORD, rec) {
+             FILL_SHADER_RECORD(rec, p, csu, vsu, fsu);
++#if V3D_VERSION < 71
++            rec.address_of_default_attribute_values = defaults;
++#endif
+         }
+     }
+ 
+@@ -1586,13 +1685,15 @@ bool mf_job_draw(struct mf_job *job, const struct mf_draw *draw) {
+         cfg.clockwise_primitives = draw->front_ccw;
+         cfg.direct3d_provoking_vertex = draw->provoking_first;
+         cfg.direct3d_wireframe_triangles_mode = draw->wireframe;
++#if V3D_VERSION >= 71
+         cfg.z_clipping_mode = V3D_Z_CLIP_MODE_ZERO_TO_ONE;
+         cfg.z_clamp_mode = draw->depth_clamp;
++        cfg.depth_bounds_test_enable = draw->depth_bounds_enable;
++#endif
+         cfg.enable_depth_offset = draw->depth_bias_enable;
+         cfg.depth_test_function =
+-            draw->depth_enable ? (enum V3D71_Compare_Function)draw->depth_func : V3D_COMPARE_FUNC_ALWAYS;
++            draw->depth_enable ? (enum V3DX(Compare_Function))draw->depth_func : V3D_COMPARE_FUNC_ALWAYS;
+         cfg.z_updates_enable = draw->depth_enable && draw->depth_write;
+-        cfg.depth_bounds_test_enable = draw->depth_bounds_enable;
+         cfg.stencil_enable = draw->stencil_enable;
+         /* 4x passes rasterise at the sample positions; oversampling needs the perpendicular
+        * end-cap line rule (v3dvx_pipeline.c pack_cfg_bits: diamond-exit does not support it) */
+@@ -1612,10 +1713,10 @@ bool mf_job_draw(struct mf_job *job, const struct mf_draw *draw) {
+             mf_cl_emit(bcl, STENCIL_CFG, st) {
+                 st.front_config = !draw->stencil_two_sided || s == 0;
+                 st.back_config = !draw->stencil_two_sided || s == 1;
+-                st.stencil_test_function = (enum V3D71_Compare_Function)sf->func;
+-                st.stencil_test_fail_op = (enum V3D71_Stencil_Op)sf->fail_op;
+-                st.depth_test_fail_op = (enum V3D71_Stencil_Op)sf->depth_fail_op;
+-                st.stencil_pass_op = (enum V3D71_Stencil_Op)sf->pass_op;
++                st.stencil_test_function = (enum V3DX(Compare_Function))sf->func;
++                st.stencil_test_fail_op = (enum V3DX(Stencil_Op))sf->fail_op;
++                st.depth_test_fail_op = (enum V3DX(Stencil_Op))sf->depth_fail_op;
++                st.stencil_pass_op = (enum V3DX(Stencil_Op))sf->pass_op;
+                 st.stencil_test_mask = sf->compare_mask;
+                 st.stencil_write_mask = sf->write_mask;
+                 st.stencil_ref_value = sf->ref;
+@@ -1693,15 +1794,20 @@ bool mf_job_draw(struct mf_job *job, const struct mf_draw *draw) {
+         ss.coverage = 1.0f;
+         ss.mask = 0xf;
+     }
++#if V3D_VERSION >= 71
+     if (draw->depth_bounds_enable) {
+         mf_cl_emit(bcl, DEPTH_BOUNDS_TEST_LIMITS, b) {
+             b.lower_test_limit = draw->depth_bounds_min;
+             b.upper_test_limit = draw->depth_bounds_max;
+         }
+     }
++#endif
+     mf_cl_emit(bcl, DEPTH_OFFSET, d) {
+         d.depth_offset_factor = draw->depth_bias_enable ? draw->depth_bias_factor : 0.0f;
+         d.depth_offset_units = draw->depth_bias_enable ? draw->depth_bias_units : 0.0f;
++#if V3D_VERSION < 71
++        if (job->has_zs && job->zs_format == MF_FORMAT_D16) d.depth_offset_units *= 256.0f;
++#endif
+         d.limit = draw->depth_bias_enable ? draw->depth_bias_limit : 0.0f;
+     }
+     if (!emit_var_flags(bcl, ARRAY_SIZE(fsd->flat_shade_flags), fsd->flat_shade_flags, emit_flat_cb))
+@@ -1754,8 +1860,13 @@ bool mf_job_draw(struct mf_job *job, const struct mf_draw *draw) {
+         clip.clip_window_height_in_pixels = y1 > y0 ? y1 - y0 : 0;
+     }
+     mf_cl_emit(bcl, CLIPPER_XY_SCALING, clip) {
++#if V3D_VERSION >= 71
+         clip.viewport_half_width_in_1_64th_of_pixel = dc.vp_scale[0] * 64.0f;
+         clip.viewport_half_height_in_1_64th_of_pixel = dc.vp_scale[1] * 64.0f;
++#else
++        clip.viewport_half_width_in_1_256th_of_pixel = dc.vp_scale[0] * 256.0f;
++        clip.viewport_half_height_in_1_256th_of_pixel = dc.vp_scale[1] * 256.0f;
++#endif
+     }
+     mf_cl_emit(bcl, CLIPPER_Z_SCALE_AND_OFFSET, clip) {
+         clip.viewport_z_offset_zc_to_zs = dc.vp_translate[2];
+@@ -1790,7 +1901,7 @@ bool mf_job_draw(struct mf_job *job, const struct mf_draw *draw) {
+             state.number_of_attribute_arrays = num_attrs;
+         }
+     }
+-    const enum V3D71_Primitive prim_mode = hw_prim_mode(draw->prim_type);
++    const enum V3DX(Primitive) prim_mode = hw_prim_mode(draw->prim_type);
+     const uint32_t ninst = draw->instance_count > 1 ? draw->instance_count : 1;
+     if (draw->base_vertex != 0 || draw->first_instance != 0) {
+         job->base_used = true;
+@@ -1914,7 +2025,7 @@ static uint32_t rt_img_format(enum mf_format f) {
+     }
+ }
+ 
+-static enum V3D71_Internal_Depth_Type internal_depth_type(enum mf_format f) {
++static enum V3DX(Internal_Depth_Type) internal_depth_type(enum mf_format f) {
+     switch (f) {
+     case MF_FORMAT_D24S8:
+         return V3D_INTERNAL_TYPE_DEPTH_24;
+@@ -1972,6 +2083,24 @@ static bool zs_needs_tile_clear(const struct mf_job *job) {
+     return (z->load != s->load) || (!z->load && (z->store || s->store));
+ }
+ 
++/* no aspect of depth/stencil is kept: V3D clears it at the start of each tile */
++static bool zs_early_clear(const struct mf_job *job) {
++    return job->has_zs && !job->zs[0].load && !job->zs[1].load && !job->zs[0].store && !job->zs[1].store;
++}
++
++/* Clear the tile buffer for the next tile. V3D 7.1 clears depth/stencil with the render targets; V3D 4.2
++ * says which, and must not be asked for depth/stencil when that is cleared early. */
++static void emit_tile_clear(struct mf_cl *cl, bool targets, bool zs) {
++#if V3D_VERSION >= 71
++    if (targets || zs) mf_cl_emit(cl, CLEAR_RENDER_TARGETS, clear);
++#else
++    if (targets || zs) mf_cl_emit(cl, CLEAR_TILE_BUFFERS, clear) {
++            clear.clear_all_render_targets = targets;
++            clear.clear_z_stencil_buffer = zs;
++        }
++#endif
++}
++
+ /* Generic tile list of a general pass: per target load / store; of layer 'layer' of a layered
+  * pass (each target's memory layer_stride bytes per layer further on) */
+ bool mf_job_copy_rt0(struct mf_job *job, const struct mf_surface *dst) {
+@@ -2069,7 +2198,7 @@ static void emit_general_tile_list(struct mf_job *job, uint32_t layer) {
+         }
+     }
+     /* reset the tile buffer to the clear colours for the next tile */
+-    if (any_unloaded || zs_needs_tile_clear(job)) mf_cl_emit(cl, CLEAR_RENDER_TARGETS, clear);
++    emit_tile_clear(cl, any_unloaded, zs_needs_tile_clear(job));
+     mf_cl_emit(cl, END_OF_TILE_MARKER, end);
+     mf_cl_emit(cl, RETURN_FROM_SUB_LIST, ret);
+ 
+@@ -2170,8 +2299,7 @@ static void emit_generic_tile_list(struct mf_job *job, bool covered, bool store0
+             store.buffer_to_store = NONE;
+         }
+     }
+-    if ((job->has_color && job->load != MF_LOAD_LOAD) || zs_needs_tile_clear(job))
+-        mf_cl_emit(cl, CLEAR_RENDER_TARGETS, clear);
++    emit_tile_clear(cl, job->has_color && job->load != MF_LOAD_LOAD, zs_needs_tile_clear(job));
+     mf_cl_emit(cl, END_OF_TILE_MARKER, end);
+     mf_cl_emit(cl, RETURN_FROM_SUB_LIST, ret);
+ 
+@@ -2550,12 +2678,89 @@ static void apply_bin_window(struct mf_job *job) {
+     rt0->offset += oy * rt0->stride + ox * format_cpp(rt0->format);
+     if (job->has_color1) job->color1.offset += oy * job->color1.stride + ox * format_cpp(job->color1.format);
+     mf_cl_rewrite(&job->bcl, job->bin_cfg_at, TILE_BINNING_MODE_CFG, cfg) {
+-        cfg.width_in_pixels = job->width;
+-        cfg.height_in_pixels = job->height;
+-        cfg.log2_tile_width = log2_tile_size(job->tile_w);
+-        cfg.log2_tile_height = log2_tile_size(job->tile_h);
++        set_tile_size(job, &cfg);
++    }
++}
++
++#if V3D_VERSION < 71
++/* v3dvx_cmd_buffer.c clamp_for_format_and_type(), V3D 4.2 branch */
++static uint32_t target_clamp(uint32_t type) {
++    switch (type) {
++    case V3D_INTERNAL_TYPE_8I:
++    case V3D_INTERNAL_TYPE_8UI:
++    case V3D_INTERNAL_TYPE_16I:
++    case V3D_INTERNAL_TYPE_16UI:
++    case V3D_INTERNAL_TYPE_32I:
++    case V3D_INTERNAL_TYPE_32UI:
++        return V3D_RENDER_TARGET_CLAMP_INT;
++    default:
++        return V3D_RENDER_TARGET_CLAMP_NONE;
++    }
++}
++
++/* Clear colours and types of the render targets: one packet with every target's type, after each target's
++ * clear colour (as cmd_buffer_emit_render_pass_rcl does for V3D 4.2). The tile buffer's layout is the
++ * hardware's business. */
++static void emit_targets_v42(struct mf_job *job, struct mf_cl *rcl) {
++    uint32_t type[MF_MAX_RTS] = {0}, bpp[MF_MAX_RTS] = {0}, clamp[MF_MAX_RTS] = {0};
++    const uint32_t n = job->general ? (job->nrt ? job->nrt : 1) : (job->has_color1 ? 2 : 1);
++    for (uint32_t i = 0; i < n; i++) {
++        const struct mf_surface *s = NULL;
++        uint32_t bytes, w[4] = {0};
++        if (job->general) {
++            const struct mf_rt_target *t = i < job->nrt ? &job->rt[i] : NULL;
++            if (t && t->surf.bo) s = &t->surf;
++            const enum mf_format f = s ? s->format : MF_FORMAT_RGBA8_UNORM;
++            rt_internal(f, &type[i], &bpp[i], &bytes);
++            rt_clear_words(f, t ? t->clear : (const double[4]){0, 0, 0, 0}, w);
++        } else {
++            s = i ? &job->color1 : job->has_color ? &job->color : NULL;
++            rt_internal(s ? s->format : MF_FORMAT_RGBA8_UNORM, &type[i], &bpp[i], &bytes);
++            if (i == 0 && type[0] == V3D_INTERNAL_TYPE_8) pack_clear_color_rgba8(job->clear_color, w);
++        }
++        clamp[i] = target_clamp(type[i]);
++        /* the height the clear assumes is the image's own, unless told */
++        uint32_t clear_pad = 0;
++        if (s && (s->tiling == MF_TILING_UIF_NO_XOR || s->tiling == MF_TILING_UIF_XOR)) {
++            const uint32_t implicit = DIV_ROUND_UP_U(job->height, 2 * v3d_utile_height(format_cpp(s->format)));
++            if (s->padded_height_ub >= implicit + 15) clear_pad = s->padded_height_ub;
++        }
++        mf_cl_emit(rcl, TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART1, clear) {
++            clear.clear_color_low_32_bits = w[0];
++            clear.clear_color_next_24_bits = w[1] & 0xffffff;
++            clear.render_target_number = i;
++        }
++        if (bpp[i] >= V3D_INTERNAL_BPP_64) {
++            mf_cl_emit(rcl, TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART2, clear) {
++                clear.clear_color_mid_low_32_bits = (w[1] >> 24) | (w[2] << 8);
++                clear.clear_color_mid_high_24_bits = (w[2] >> 24) | ((w[3] & 0xffff) << 8);
++                clear.render_target_number = i;
++            }
++        }
++        if (bpp[i] >= V3D_INTERNAL_BPP_128 || clear_pad) {
++            mf_cl_emit(rcl, TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART3, clear) {
++                clear.uif_padded_height_in_uif_blocks = clear_pad;
++                clear.clear_color_high_16_bits = w[3] >> 16;
++                clear.render_target_number = i;
++            }
++        }
++    }
++    mf_cl_emit(rcl, TILE_RENDERING_MODE_CFG_COLOR, rt) {
++        rt.render_target_0_internal_bpp = bpp[0];
++        rt.render_target_0_internal_type = type[0];
++        rt.render_target_0_clamp = clamp[0];
++        rt.render_target_1_internal_bpp = bpp[1];
++        rt.render_target_1_internal_type = type[1];
++        rt.render_target_1_clamp = clamp[1];
++        rt.render_target_2_internal_bpp = bpp[2];
++        rt.render_target_2_internal_type = type[2];
++        rt.render_target_2_clamp = clamp[2];
++        rt.render_target_3_internal_bpp = bpp[3];
++        rt.render_target_3_internal_type = type[3];
++        rt.render_target_3_clamp = clamp[3];
+     }
+ }
++#endif
+ 
+ bool mf_job_end(struct mf_job *job, struct mf_submit_cl *submit) {
+     struct mf_device *dev = job->dev;
+@@ -2573,26 +2778,27 @@ bool mf_job_end(struct mf_job *job, struct mf_submit_cl *submit) {
+     struct mf_cl *rcl = &job->rcl;
+     /* Common config must be the first TILE_RENDERING_MODE_CFG and
+     * ZS_CLEAR_VALUES the last. */
+-    const bool zs_needs_load = job->zs[0].load || job->zs[1].load;
+-    const bool zs_needs_store = job->zs[0].store || job->zs[1].store;
+     mf_cl_emit(rcl, TILE_RENDERING_MODE_CFG_COMMON, config) {
+         config.early_z_disable = true;
+-        config.depth_buffer_disable = false;
+-        if (job->has_zs) {
+-            config.internal_depth_type = internal_depth_type(job->zs_format);
+-            config.early_depth_stencil_clear = !zs_needs_load && !zs_needs_store;
+-        } else {
+-            config.early_depth_stencil_clear = false;
+-        }
++        if (job->has_zs) config.internal_depth_type = internal_depth_type(job->zs_format);
++        config.early_depth_stencil_clear = zs_early_clear(job);
+         config.image_width_pixels = job->width;
+         config.image_height_pixels = job->height;
+         config.number_of_render_targets =
+             job->general ? (job->nrt ? job->nrt : 1) : (job->has_color1 ? 2 : 1);
+         config.multisample_mode_4x = job->msaa;
+         config.double_buffer_in_non_ms_mode = false;
++#if V3D_VERSION >= 71
++        config.depth_buffer_disable = false;
+         config.log2_tile_width = log2_tile_size(job->tile_w);
+         config.log2_tile_height = log2_tile_size(job->tile_h);
++#else
++        config.maximum_bpp_of_all_render_targets = job->tile_bpp;
++#endif
+     }
++#if V3D_VERSION < 71
++    emit_targets_v42(job, rcl);
++#else
+     if (job->general) {
+         /* every target slot gets a configuration (empty slots a minimal one)
+        * so FS output n always lands in tile-buffer target n */
+@@ -2679,6 +2885,7 @@ bool mf_job_end(struct mf_job *job, struct mf_submit_cl *submit) {
+             }
+         }
+     }
++#endif
+     mf_cl_emit(rcl, TILE_RENDERING_MODE_CFG_ZS_CLEAR_VALUES, clear) {
+         clear.z_clear_value = job->has_zs ? job->clear_depth : 1.0f;
+         clear.stencil_clear_value = job->has_zs ? job->clear_stencil : 0;
+@@ -2716,7 +2923,7 @@ bool mf_job_end(struct mf_job *job, struct mf_submit_cl *submit) {
+         mf_cl_emit(rcl, STORE_TILE_BUFFER_GENERAL, store) {
+             store.buffer_to_store = NONE;
+         }
+-        if (i == 0) mf_cl_emit(rcl, CLEAR_RENDER_TARGETS, clear);
++        if (i == 0) emit_tile_clear(rcl, true, !zs_early_clear(job));
+         mf_cl_emit(rcl, END_OF_TILE_MARKER, end);
+     }
+     mf_cl_emit(rcl, FLUSH_VCD_CACHE, flush);
+@@ -3170,7 +3377,7 @@ bool mf_compute_run(struct mf_device *dev, const struct mf_compute_dispatch *dis
+     }
+ 
+     if (ok) {
+-        /* Pack V3D 7.1 CSD registers (v3dv_cmd_buffer.c: cmd_buffer_create_csd_job). */
++        /* Pack the CSD registers (v3dv_cmd_buffer.c: cmd_buffer_create_csd_job). */
+         const uint32_t wgs_per_sg = v3d_csd_choose_workgroups_per_supergroup(
+             dev->devinfo, cpd->can_use_supergroups, cpd->base.has_control_barrier, cpd->base.threads, num_wgs,
+             wg_size);
+@@ -3188,14 +3395,15 @@ bool mf_compute_run(struct mf_device *dev, const struct mf_compute_dispatch *dis
+             ((wg_size & 0xffu) << V3D_CSD_CFG3_WG_SIZE_SHIFT) |
+             /* how many supergroups may run at once, less one. 0 (what Mesa leaves here) runs them one
+                     * after the other: measured on the Pi 5 (7.1.7), 16x1 groups 46.6 -> 4.6 ms, 16x16 6.6 -> 4.7 */
+-            (0x3fu << V3D_CSD_CFG3_MAX_SG_ID_SHIFT);
++            ((V3D_VERSION >= 71 ? 0x3fu : 0u) << V3D_CSD_CFG3_MAX_SG_ID_SHIFT);
+         /* V3D 7.1.6+ takes exact num_batches (earlier revs took num_batches - 1). */
+         sub.cfg[4] = (dev->devinfo->ver > 71 || (dev->devinfo->ver == 71 && dev->devinfo->rev >= 6))
+                          ? num_batches
+                          : (num_batches - 1u);
+         sub.cfg[5] = (p->cs.bo->offset + p->cs.code_offset) |
+                      (cpd->base.single_seg ? V3D_CSD_CFG5_SINGLE_SEG : 0u) |
+-                     (cpd->base.threads == 4 ? V3D_CSD_CFG5_THREADING : 0u);
++                     (cpd->base.threads == 4 ? V3D_CSD_CFG5_THREADING : 0u) |
++                     (V3D_VERSION < 71 ? V3D_CSD_CFG5_PROPAGATE_NANS : 0u); /* reserved from 7.1 */
+         sub.cfg[6] = unif_bo->offset;
+         sub.cfg7 = 0;
+ 
+diff --git a/malum-metal/v3d/mfv3d_offline.c b/malum-metal/v3d/mfv3d_offline.c
+index 7bf189b..c33b11c 100644
+--- a/malum-metal/v3d/mfv3d_offline.c
++++ b/malum-metal/v3d/mfv3d_offline.c
+@@ -4,7 +4,8 @@
+  * 32-bit space (like the V3D MMU's). Submissions are copied into a log so a
+  * test can decode/validate them. GET_PARAM answers with the identity of the
+  * Raspberry Pi 5 V3D as the Malum kernel reports it (V3D 7.1.7, 1 core,
+- * 4 slices x 4 QPUs). */
++ * 4 slices x 4 QPUs), or built for V3D 4.2 with the Raspberry Pi 4's
++ * (4.2.14, 1 core, 2 slices x 4 QPUs), as Mesa's DRM shim gives it. */
+ #include "mfv3d_offline.h"
+ 
+ #include <stdlib.h>
+@@ -110,10 +111,16 @@ const struct mf_backend_ops mf_offline_ops = {
+ void mf_offline_init(struct mf_offline *o) {
+     memset(o, 0, sizeof(*o));
+     o->next_va = 0x00100000u;
++#if V3D_VERSION < 71
++    o->core_ident0 = 0x04443356u;
++    o->core_ident1 = 0x81001422u;
++    o->hub_ident3 = 0x00000e00u;
++#else
+     /* CORE0_IDENT0: 'V3D' tech id + major version in [31:24] */
+     o->core_ident0 = (7u << 24) | 0x443356u;
+     /* CORE0_IDENT1: minor [3:0], NSLC [7:4], QUPS [11:8], VPM size/8K [31:28] */
+     o->core_ident1 = (2u << 28) | (4u << 8) | (4u << 4) | 1u;
+     /* HUB_IDENT3: IPREV (revision) [15:8], compat rev [23:16] */
+     o->hub_ident3 = (7u << 8);
++#endif
+ }
+diff --git a/malum-metal/v3d/mfv3d_shader.c b/malum-metal/v3d/mfv3d_shader.c
+index 5777401..1e03cc7 100644
+--- a/malum-metal/v3d/mfv3d_shader.c
++++ b/malum-metal/v3d/mfv3d_shader.c
+@@ -43,7 +43,7 @@
+ 
+ const struct nir_shader_compiler_options *mf_nir_options(struct mf_device *dev) {
+     (void)dev;
+-    return &malum_v3d71_options;
++    return &malum_v3d_options;
+ }
+ 
+ static unsigned type_size_vec4(const struct glsl_type *type, bool bindless) {
+@@ -118,12 +118,14 @@ static bool keep_half_conversion(nir_builder *b, nir_instr *instr, void *data) {
+ 
+ /* Keep the seven V3D 7.1 operations handled natively by Mesa's
+  * lower_bit_size_cb. Handle the other half operations here so a comparison
+- * still observes the rounding inserted by nir_lower_bit_size. */
++ * still observes the rounding inserted by nir_lower_bit_size. V3D 4.2 has no
++ * half arithmetic: there the seven are widened like the others. */
+ static unsigned half_alu_bit_size_cb(const nir_instr *instr, void *data) {
+     (void)data;
+     if (instr->type != nir_instr_type_alu) return 0;
+     const nir_alu_instr *alu = nir_instr_as_alu(instr);
+     switch (alu->op) {
++#if V3D_VERSION >= 71
+     case nir_op_fadd:
+     case nir_op_fsub:
+     case nir_op_fmul:
+@@ -131,6 +133,7 @@ static unsigned half_alu_bit_size_cb(const nir_instr *instr, void *data) {
+     case nir_op_fmax:
+     case nir_op_fabs:
+     case nir_op_fneg:
++#endif
+     case nir_op_mov:
+     case nir_op_vec2:
+     case nir_op_vec3:
+diff --git a/malum-metal/v3d/nir_options.h b/malum-metal/v3d/nir_options.h
+index 26d5c7c..a49ad88 100644
+--- a/malum-metal/v3d/nir_options.h
++++ b/malum-metal/v3d/nir_options.h
+@@ -3,14 +3,20 @@
+ #include "compiler/nir/nir.h"
+ 
+ /* Adapted from Mesa's v3dv_pipeline_get_nir_options (MIT). Both the fixed
+- * programs and the AIR compiler target V3D 7.1 exclusively. Keep these
++ * programs and the AIR compiler target one version, V3D_VERSION: 7.1, or
++ * 4.2, which has no byte dot products and no saturate. Keep these
+  * fields in Mesa declaration order for C++20. NIR proves operand bounds
+  * before selecting the narrow multiply instructions. */
+-static const nir_shader_compiler_options malum_v3d71_options = {
++#ifndef V3D_VERSION
++#define V3D_VERSION 71
++#endif
++
++static const nir_shader_compiler_options malum_v3d_options = {
+     .lower_fdiv = true,
+     .lower_flrp16 = true,
+     .lower_flrp32 = true,
+     .lower_fpow = true,
++    .lower_fsat = V3D_VERSION < 71,
+     .lower_fsqrt = true,
+     .lower_fmod = true,
+     .lower_bitfield_extract = true,
+@@ -56,9 +62,9 @@ static const nir_shader_compiler_options malum_v3d71_options = {
+     .has_umul24 = true,
+     .has_fsub = true,
+     .has_isub = true,
+-    .has_sdot_4x8 = true,
+-    .has_udot_4x8 = true,
+-    .has_sudot_4x8 = true,
++    .has_sdot_4x8 = V3D_VERSION >= 71,
++    .has_udot_4x8 = V3D_VERSION >= 71,
++    .has_sudot_4x8 = V3D_VERSION >= 71,
+     .has_uclz = true,
+     .max_unroll_iterations = 16,
+     .force_indirect_unrolling = (nir_var_shader_in | nir_var_function_temp),
+diff --git a/tests/graphics/command_decoder.c b/tests/graphics/command_decoder.c
+index e8b2cf8..399794e 100644
+--- a/tests/graphics/command_decoder.c
++++ b/tests/graphics/command_decoder.c
+@@ -1,4 +1,4 @@
+-/* command_decoder.c - offline decoding and validation of V3D 7.1 jobs.
++/* command_decoder.c - offline decoding and validation of V3D 7.1 (or, by V3D_VERSION, 4.2) jobs.
+  *
+  * Uses Mesa's packet spec (v3d_packet.xml, embedded at build time) to walk
+  * every control list the way the CLE would, and Mesa's CLIF dumper for a
+@@ -14,6 +14,7 @@
+ #include "broadcom/clif/clif_dump.h"
+ #include "clif_output.h"
+ #include "broadcom/cle/v3d_decoder.h"
++#include "broadcom/common/v3d_util.h"
+ #include "broadcom/qpu/qpu_instr.h"
+ #include "drm-uapi/v3d_drm.h"
+ 
+@@ -22,7 +23,9 @@
+ #define __gen_address_offset(reloc) (*(reloc))
+ #define __gen_emit_reloc(cl, reloc)
+ #define __gen_unpack_address(cl, s, e) (__gen_unpack_uint(cl, s, e) << (31 - (e - s)))
++#ifndef V3D_VERSION
+ #define V3D_VERSION 71
++#endif
+ #include "broadcom/common/v3d_macros.h"
+ #include "broadcom/cle/v3dx_pack.h"
+ 
+@@ -188,16 +191,16 @@ check_shader(struct vctx *v, uint32_t addr, uint32_t unif, const char *what)
+                ERR(v, "%s: TMU config %s 0x%08x points outside the job BOs", what,
+                    is_p1 ? "P1 (sampler)" : "P0 (texture)", w);
+             } else if (is_p1 && !no_sampler) {
+-               struct V3D71_SAMPLER_STATE s;
+-               V3D71_SAMPLER_STATE_unpack(sp, &s);
++               struct V3DX(SAMPLER_STATE) s;
++               V3DX(SAMPLER_STATE_unpack)(sp, &s);
+                v->st->samplers++;
+                v->st->sampler_min_lod = s.min_level_of_detail;
+                v->st->sampler_max_lod = s.max_level_of_detail;
+                v->st->sampler_aniso = s.anisotropy_enable;
+                v->st->sampler_max_aniso = s.maximum_anisotropy;
+             } else if (!is_p1 && !is_p2) {
+-               struct V3D71_TEXTURE_SHADER_STATE t;
+-               V3D71_TEXTURE_SHADER_STATE_unpack(sp, &t);
++               struct V3DX(TEXTURE_SHADER_STATE) t;
++               V3DX(TEXTURE_SHADER_STATE_unpack)(sp, &t);
+                uint32_t bpp = 4;
+                if (t.texture_type == TEXTURE_DATA_FORMAT_R8 || t.texture_type == TEXTURE_DATA_FORMAT_R8UI)
+                   bpp = 1;
+@@ -233,15 +236,15 @@ check_shader_record(struct vctx *v, uint32_t rec, uint32_t num_attrs, bool after
+    /* after the geometry shader's records it simply follows them (v3dvx_cmd_buffer.c) */
+    if ((rec & 31) && !after_gs)
+       ERR(v, "shader record 0x%08x not 32-byte aligned", rec);
+-   const uint32_t len = V3D71_GL_SHADER_STATE_RECORD_length +
+-                        num_attrs * V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_length;
++   const uint32_t len = V3DX(GL_SHADER_STATE_RECORD_length) +
++                        num_attrs * V3DX(GL_SHADER_STATE_ATTRIBUTE_RECORD_length);
+    const uint8_t *p = vaddr(v, rec, len);
+    if (!p) {
+       ERR(v, "shader record 0x%08x (+%u bytes) not inside a job BO", rec, len);
+       return;
+    }
+-   struct V3D71_GL_SHADER_STATE_RECORD r;
+-   V3D71_GL_SHADER_STATE_RECORD_unpack(p, &r);
++   struct V3DX(GL_SHADER_STATE_RECORD) r;
++   V3DX(GL_SHADER_STATE_RECORD_unpack)(p, &r);
+    check_shader(v, r.coordinate_shader_code_address, r.coordinate_shader_uniforms_address,
+                 "coordinate shader");
+    check_shader(v, r.vertex_shader_code_address, r.vertex_shader_uniforms_address, "vertex shader");
+@@ -251,10 +254,16 @@ check_shader_record(struct vctx *v, uint32_t rec, uint32_t num_attrs, bool after
+        !lookup(v, r.vertex_shader_uniforms_address, 4) ||
+        !lookup(v, r.fragment_shader_uniforms_address, 4))
+       ERR(v, "shader record 0x%08x: uniform stream outside the job BOs", rec);
++#if V3D_VERSION < 71
++   const float *defaults = (const float *)vaddr(v, r.address_of_default_attribute_values, 256);
++   if (!defaults || (r.address_of_default_attribute_values & 15) || defaults[0] != 0.0f || defaults[3] != 1.0f ||
++       defaults[63] != 1.0f)
++      ERR(v, "shader record 0x%08x: default attribute values 0x%08x", rec, r.address_of_default_attribute_values);
++#endif
+    for (uint32_t i = 0; i < num_attrs; i++) {
+-      struct V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD a;
+-      V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_unpack(
+-         p + V3D71_GL_SHADER_STATE_RECORD_length + i * V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_length, &a);
++      struct V3DX(GL_SHADER_STATE_ATTRIBUTE_RECORD) a;
++      V3DX(GL_SHADER_STATE_ATTRIBUTE_RECORD_unpack)(
++         p + V3DX(GL_SHADER_STATE_RECORD_length) + i * V3DX(GL_SHADER_STATE_ATTRIBUTE_RECORD_length), &a);
+       if (!lookup(v, a.address, 4))
+          ERR(v, "attribute %u address 0x%08x outside the job BOs", i, a.address);
+    }
+@@ -265,8 +274,8 @@ check_shader_record(struct vctx *v, uint32_t rec, uint32_t num_attrs, bool after
+ static void
+ check_gs_shader_record(struct vctx *v, uint32_t rec, uint32_t num_attrs)
+ {
+-   const uint32_t gs_len = V3D71_GEOMETRY_SHADER_STATE_RECORD_length + V3D71_TESSELLATION_GEOMETRY_COMMON_PARAMS_length +
+-                           2 * V3D71_TESSELLATION_GEOMETRY_SHADER_PARAMS_length;
++   const uint32_t gs_len = V3DX(GEOMETRY_SHADER_STATE_RECORD_length) + V3DX(TESSELLATION_GEOMETRY_COMMON_PARAMS_length) +
++                           2 * V3DX(TESSELLATION_GEOMETRY_SHADER_PARAMS_length);
+    if (rec & 31)
+       ERR(v, "GS shader record 0x%08x not 32-byte aligned", rec);
+    const uint8_t *p = vaddr(v, rec, gs_len);
+@@ -274,8 +283,8 @@ check_gs_shader_record(struct vctx *v, uint32_t rec, uint32_t num_attrs)
+       ERR(v, "GS shader record 0x%08x (+%u bytes) not inside a job BO", rec, gs_len);
+       return;
+    }
+-   struct V3D71_GEOMETRY_SHADER_STATE_RECORD g;
+-   V3D71_GEOMETRY_SHADER_STATE_RECORD_unpack(p, &g);
++   struct V3DX(GEOMETRY_SHADER_STATE_RECORD) g;
++   V3DX(GEOMETRY_SHADER_STATE_RECORD_unpack)(p, &g);
+    check_shader(v, g.geometry_bin_mode_shader_code_address, g.geometry_bin_mode_shader_uniforms_address,
+                 "geometry shader (bin)");
+    check_shader(v, g.geometry_render_mode_shader_code_address, g.geometry_render_mode_shader_uniforms_address,
+@@ -283,16 +292,16 @@ check_gs_shader_record(struct vctx *v, uint32_t rec, uint32_t num_attrs)
+    if (!lookup(v, g.geometry_bin_mode_shader_uniforms_address, 4) ||
+        !lookup(v, g.geometry_render_mode_shader_uniforms_address, 4))
+       ERR(v, "GS shader record 0x%08x: uniform stream outside the job BOs", rec);
+-   struct V3D71_TESSELLATION_GEOMETRY_COMMON_PARAMS c;
+-   V3D71_TESSELLATION_GEOMETRY_COMMON_PARAMS_unpack(p + V3D71_GEOMETRY_SHADER_STATE_RECORD_length, &c);
++   struct V3DX(TESSELLATION_GEOMETRY_COMMON_PARAMS) c;
++   V3DX(TESSELLATION_GEOMETRY_COMMON_PARAMS_unpack)(p + V3DX(GEOMETRY_SHADER_STATE_RECORD_length), &c);
+    if (c.geometry_shader_output_format > 2 || c.geometry_shader_instances == 0)
+       ERR(v, "GS shader record 0x%08x: output format %u, %u instances", rec, c.geometry_shader_output_format,
+           c.geometry_shader_instances);
+    for (int k = 0; k < 2; k++) {
+-      struct V3D71_TESSELLATION_GEOMETRY_SHADER_PARAMS t;
+-      V3D71_TESSELLATION_GEOMETRY_SHADER_PARAMS_unpack(p + V3D71_GEOMETRY_SHADER_STATE_RECORD_length +
+-                                                       V3D71_TESSELLATION_GEOMETRY_COMMON_PARAMS_length +
+-                                                       k * V3D71_TESSELLATION_GEOMETRY_SHADER_PARAMS_length, &t);
++      struct V3DX(TESSELLATION_GEOMETRY_SHADER_PARAMS) t;
++      V3DX(TESSELLATION_GEOMETRY_SHADER_PARAMS_unpack)(p + V3DX(GEOMETRY_SHADER_STATE_RECORD_length) +
++                                                       V3DX(TESSELLATION_GEOMETRY_COMMON_PARAMS_length) +
++                                                       k * V3DX(TESSELLATION_GEOMETRY_SHADER_PARAMS_length), &t);
+       if (t.gs_output_segment_size_in_sectors == 0)
+          ERR(v, "GS shader record 0x%08x: %s GS output segment of 0 sectors", rec, k ? "render" : "bin");
+    }
+@@ -301,8 +310,27 @@ check_gs_shader_record(struct vctx *v, uint32_t rec, uint32_t num_attrs)
+ }
+ 
+ #define RCFG_COMMON (0x100 | 0)
++#if V3D_VERSION >= 71
+ #define RCFG_ZS     (0x100 | 1)
+ #define RCFG_RT1    (0x100 | 2)
++#else
++#define RCFG_ZS     (0x100 | 2)
++#define RCFG_RT1    (0x100 | 1) /* one packet for every target's type */
++#endif
++
++#if V3D_VERSION < 71
++/* the tile size V3D 4.2 derives from a tile (binning or rendering) mode configuration, as log2 */
++#define TILE_LOG2(v, c, w, h) \
++   do { \
++      uint32_t tw_, th_; \
++      v3d_choose_tile_size((v)->dev->devinfo, (c).number_of_render_targets, (c).maximum_bpp_of_all_render_targets, 0, \
++                           (c).multisample_mode_4x, (c).double_buffer_in_non_ms_mode, &tw_, &th_); \
++      (w) = __builtin_ctz(tw_ / 8); \
++      (h) = __builtin_ctz(th_ / 8); \
++   } while (0)
++#else
++#define TILE_LOG2(v, c, w, h) ((w) = (c).log2_tile_width, (h) = (c).log2_tile_height)
++#endif
+ 
+ #define MAX_PACKETS 4096
+ struct walk {
+@@ -372,24 +400,24 @@ walk_cl(struct vctx *v, const char *what, uint32_t start, uint32_t end, int term
+       const uint8_t op = p[0];
+       check_addresses(v, grp, p, addr);
+       if (w->n < MAX_PACKETS) {
+-          w->ops[w->n] = op == V3D71_TILE_RENDERING_MODE_CFG_COMMON_opcode ? (0x100 | (p[1] & 7)) : op;
++          w->ops[w->n] = op == V3DX(TILE_RENDERING_MODE_CFG_COMMON_opcode) ? (0x100 | (p[1] & 7)) : op;
+           w->names[w->n] = name;
+           w->offsets[w->n] = addr - start;
+           w->n++;
+       }
+ 
+-      if (op == V3D71_GL_SHADER_STATE_opcode) {
+-         struct V3D71_GL_SHADER_STATE s;
+-         V3D71_GL_SHADER_STATE_unpack(p, &s);
++      if (op == V3DX(GL_SHADER_STATE_opcode)) {
++         struct V3DX(GL_SHADER_STATE) s;
++         V3DX(GL_SHADER_STATE_unpack)(p, &s);
+          check_shader_record(v, s.address, s.number_of_attribute_arrays, false);
+-      } else if (op == V3D71_GL_SHADER_STATE_INCLUDING_GS_opcode) {
+-         struct V3D71_GL_SHADER_STATE_INCLUDING_GS s;
+-         V3D71_GL_SHADER_STATE_INCLUDING_GS_unpack(p, &s);
++      } else if (op == V3DX(GL_SHADER_STATE_INCLUDING_GS_opcode)) {
++         struct V3DX(GL_SHADER_STATE_INCLUDING_GS) s;
++         V3DX(GL_SHADER_STATE_INCLUDING_GS_unpack)(p, &s);
+          check_gs_shader_record(v, s.address, s.number_of_attribute_arrays);
+-      } else if (op == V3D71_START_ADDRESS_OF_GENERIC_TILE_LIST_opcode && gtl_start) {
++      } else if (op == V3DX(START_ADDRESS_OF_GENERIC_TILE_LIST_opcode) && gtl_start) {
+          /* one per layer of a layered pass */
+-         struct V3D71_START_ADDRESS_OF_GENERIC_TILE_LIST g;
+-         V3D71_START_ADDRESS_OF_GENERIC_TILE_LIST_unpack(p, &g);
++         struct V3DX(START_ADDRESS_OF_GENERIC_TILE_LIST) g;
++         V3DX(START_ADDRESS_OF_GENERIC_TILE_LIST_unpack)(p, &g);
+          if (*ngtl < MAX_GTL) {
+             gtl_start[*ngtl] = g.start;
+             gtl_end[*ngtl] = g.end;
+@@ -397,21 +425,23 @@ walk_cl(struct vctx *v, const char *what, uint32_t start, uint32_t end, int term
+          } else {
+             ERR(v, "%s: more than %u generic tile lists", what, MAX_GTL);
+          }
+-      } else if (op == V3D71_CFG_BITS_opcode) {
+-         struct V3D71_CFG_BITS c;
+-         V3D71_CFG_BITS_unpack(p, &c);
++      } else if (op == V3DX(CFG_BITS_opcode)) {
++         struct V3DX(CFG_BITS) c;
++         V3DX(CFG_BITS_unpack)(p, &c);
++#if V3D_VERSION >= 71
+          v->depth_bounds_on = c.depth_bounds_test_enable;
+-      } else if (op == V3D71_DEPTH_BOUNDS_TEST_LIMITS_opcode) {
+-         struct V3D71_DEPTH_BOUNDS_TEST_LIMITS b;
+-         V3D71_DEPTH_BOUNDS_TEST_LIMITS_unpack(p, &b);
++      } else if (op == V3DX(DEPTH_BOUNDS_TEST_LIMITS_opcode)) {
++         struct V3DX(DEPTH_BOUNDS_TEST_LIMITS) b;
++         V3DX(DEPTH_BOUNDS_TEST_LIMITS_unpack)(p, &b);
+          v->depth_bounds_set = true;
+          v->st->depth_bounds_min = b.lower_test_limit;
+          v->st->depth_bounds_max = b.upper_test_limit;
+          if (!(b.lower_test_limit <= b.upper_test_limit))
+             ERR(v, "%s @0x%08x: depth bounds [%g, %g] are empty", what, addr, b.lower_test_limit, b.upper_test_limit);
+-      } else if (op == V3D71_VERTEX_ARRAY_PRIMS_opcode || op == V3D71_INDEXED_PRIM_LIST_opcode ||
+-                 op == V3D71_VERTEX_ARRAY_INSTANCED_PRIMS_opcode ||
+-                 op == V3D71_INDEXED_INSTANCED_PRIM_LIST_opcode) {
++#endif
++      } else if (op == V3DX(VERTEX_ARRAY_PRIMS_opcode) || op == V3DX(INDEXED_PRIM_LIST_opcode) ||
++                 op == V3DX(VERTEX_ARRAY_INSTANCED_PRIMS_opcode) ||
++                 op == V3DX(INDEXED_INSTANCED_PRIM_LIST_opcode)) {
+          v->st->draws++;
+          if (v->depth_bounds_on) {
+             v->st->depth_bounds_draws++;
+@@ -445,7 +475,7 @@ mf_validate_submit(struct mf_device *dev, const struct mf_submit_cl *submit,
+    struct clif_output stream = { .file = devnull };
+    v.clif = make_clif(dev, bos, bo_count, &stream.log, false, NULL);
+ 
+-   if (!lookup(&v, submit->qma, submit->qms) || !lookup(&v, submit->qts, 4))
++   if (submit->bcl_start != submit->bcl_end && (!lookup(&v, submit->qma, submit->qms) || !lookup(&v, submit->qts, 4)))
+       ERR(&v, "tile alloc / tile state memory not inside the job BOs");
+ 
+    /* ---- BCL ---- */
+@@ -454,16 +484,16 @@ mf_validate_submit(struct mf_device *dev, const struct mf_submit_cl *submit,
+    if (submit->bcl_start != submit->bcl_end) {
+       if (walk_cl(&v, "BCL", submit->bcl_start, submit->bcl_end, -1, &bcl, NULL, NULL, NULL)) {
+          v.st->bcl_packets = bcl.n;
+-         int i_cfg = find_first(&bcl, V3D71_TILE_BINNING_MODE_CFG_opcode);
+-         int i_stb = find_first(&bcl, V3D71_START_TILE_BINNING_opcode);
+-         int i_gss = find_first(&bcl, V3D71_GL_SHADER_STATE_opcode);
+-         const int i_ggs = find_first(&bcl, V3D71_GL_SHADER_STATE_INCLUDING_GS_opcode);
++         int i_cfg = find_first(&bcl, V3DX(TILE_BINNING_MODE_CFG_opcode));
++         int i_stb = find_first(&bcl, V3DX(START_TILE_BINNING_opcode));
++         int i_gss = find_first(&bcl, V3DX(GL_SHADER_STATE_opcode));
++         const int i_ggs = find_first(&bcl, V3DX(GL_SHADER_STATE_INCLUDING_GS_opcode));
+          if (i_ggs >= 0 && (i_gss < 0 || i_ggs < i_gss))
+             i_gss = i_ggs;
+-         const int i_nl = find_first(&bcl, V3D71_NUMBER_OF_LAYERS_opcode);
++         const int i_nl = find_first(&bcl, V3DX(NUMBER_OF_LAYERS_opcode));
+          if (i_nl >= 0) {
+-            struct V3D71_NUMBER_OF_LAYERS nl;
+-            V3D71_NUMBER_OF_LAYERS_unpack(vaddr(&v, submit->bcl_start + bcl.offsets[i_nl], 1), &nl);
++            struct V3DX(NUMBER_OF_LAYERS) nl;
++            V3DX(NUMBER_OF_LAYERS_unpack)(vaddr(&v, submit->bcl_start + bcl.offsets[i_nl], 1), &nl);
+             bin_layers = nl.number_of_layers;
+          }
+          if (i_cfg < 0)
+@@ -472,22 +502,21 @@ mf_validate_submit(struct mf_device *dev, const struct mf_submit_cl *submit,
+             ERR(&v, "BCL: Start Tile Binning missing or before the binning config");
+          if (i_gss >= 0 && i_gss < i_stb)
+             ERR(&v, "BCL: draw state before Start Tile Binning");
+-         if (!last_is(&bcl, V3D71_FLUSH_opcode))
++         if (!last_is(&bcl, V3DX(FLUSH_opcode)))
+             ERR(&v, "BCL does not end with Flush (ends with '%s')", last_name(&bcl));
+          if (i_cfg >= 0) {
+-            struct V3D71_TILE_BINNING_MODE_CFG c;
+-            V3D71_TILE_BINNING_MODE_CFG_unpack(vaddr(&v, submit->bcl_start + bcl.offsets[i_cfg], 1), &c);
++            struct V3DX(TILE_BINNING_MODE_CFG) c;
++            V3DX(TILE_BINNING_MODE_CFG_unpack)(vaddr(&v, submit->bcl_start + bcl.offsets[i_cfg], 1), &c);
+             bin_w = c.width_in_pixels;
+             bin_h = c.height_in_pixels;
+-            bin_lw = c.log2_tile_width;
+-            bin_lh = c.log2_tile_height;
++            TILE_LOG2(&v, c, bin_lw, bin_lh);
+          }
+          int first_prim = -1;
+          const uint16_t prim_ops[4] = {
+-            V3D71_VERTEX_ARRAY_PRIMS_opcode,
+-            V3D71_INDEXED_PRIM_LIST_opcode,
+-            V3D71_VERTEX_ARRAY_INSTANCED_PRIMS_opcode,
+-            V3D71_INDEXED_INSTANCED_PRIM_LIST_opcode,
++            V3DX(VERTEX_ARRAY_PRIMS_opcode),
++            V3DX(INDEXED_PRIM_LIST_opcode),
++            V3DX(VERTEX_ARRAY_INSTANCED_PRIMS_opcode),
++            V3DX(INDEXED_INSTANCED_PRIM_LIST_opcode),
+          };
+          for (int k = 0; k < 4; k++) {
+             int p_idx = find_first(&bcl, prim_ops[k]);
+@@ -507,24 +536,24 @@ mf_validate_submit(struct mf_device *dev, const struct mf_submit_cl *submit,
+       if (rcl.n == 0 || rcl.ops[0] != RCFG_COMMON)
+          ERR(&v, "RCL must start with Tile Rendering Mode Cfg (Common), starts with '%s'",
+              rcl.n ? rcl.names[0] : "");
+-      if (!last_is(&rcl, V3D71_END_OF_RENDERING_opcode))
++      if (!last_is(&rcl, V3DX(END_OF_RENDERING_opcode)))
+          ERR(&v, "RCL does not end with End of rendering (ends with '%s')", last_name(&rcl));
+       int i_zs = find_first(&rcl, RCFG_ZS);
+-      int i_init = find_first(&rcl, V3D71_TILE_LIST_INITIAL_BLOCK_SIZE_opcode);
++      int i_init = find_first(&rcl, V3DX(TILE_LIST_INITIAL_BLOCK_SIZE_opcode));
+       int i_rt = find_first(&rcl, RCFG_RT1);
+-      int i_st = find_first(&rcl, V3D71_SUPERTILE_COORDINATES_opcode);
++      int i_st = find_first(&rcl, V3DX(SUPERTILE_COORDINATES_opcode));
+       if (i_rt < 0 || i_zs < 0 || i_rt > i_zs)
+          ERR(&v, "RCL: render target config must precede ZS clear values");
+       if (i_init < 0 || i_init < i_zs)
+          ERR(&v, "RCL: Tile List Initial Block Size missing or before ZS clear values");
+       if (i_st < 0)
+          ERR(&v, "RCL: no Supertile Coordinates (nothing rendered)");
+-      v.st->supertiles = count(&rcl, V3D71_SUPERTILE_COORDINATES_opcode);
++      v.st->supertiles = count(&rcl, V3DX(SUPERTILE_COORDINATES_opcode));
+ 
+-      int i_cfg = find_first(&rcl, V3D71_MULTICORE_RENDERING_SUPERTILE_CFG_opcode);
++      int i_cfg = find_first(&rcl, V3DX(MULTICORE_RENDERING_SUPERTILE_CFG_opcode));
+       if (i_cfg >= 0) {
+-         struct V3D71_MULTICORE_RENDERING_SUPERTILE_CFG c;
+-         V3D71_MULTICORE_RENDERING_SUPERTILE_CFG_unpack(
++         struct V3DX(MULTICORE_RENDERING_SUPERTILE_CFG) c;
++         V3DX(MULTICORE_RENDERING_SUPERTILE_CFG_unpack)(
+             vaddr(&v, submit->rcl_start + rcl.offsets[i_cfg], 1), &c);
+          /* a layered pass renders the supertiles of every layer */
+          if (v.st->supertiles == 0 ||
+@@ -533,22 +562,36 @@ mf_validate_submit(struct mf_device *dev, const struct mf_submit_cl *submit,
+                 c.total_frame_width_in_supertiles, c.total_frame_height_in_supertiles, bin_layers);
+          if (submit->bcl_start != submit->bcl_end && bin_layers > 1 &&
+              (ngtl != bin_layers ||
+-              count(&rcl, V3D71_MULTICORE_RENDERING_TILE_LIST_SET_BASE_opcode) != bin_layers))
++              count(&rcl, V3DX(MULTICORE_RENDERING_TILE_LIST_SET_BASE_opcode)) != bin_layers))
+             ERR(&v, "RCL: %u layers binned, %u generic tile lists and %u tile list bases", bin_layers, ngtl,
+-                count(&rcl, V3D71_MULTICORE_RENDERING_TILE_LIST_SET_BASE_opcode));
++                count(&rcl, V3DX(MULTICORE_RENDERING_TILE_LIST_SET_BASE_opcode)));
+          if (c.total_frame_width_in_supertiles * c.total_frame_height_in_supertiles > 256)
+             ERR(&v, "RCL: more than 256 supertiles");
+       } else {
+          ERR(&v, "RCL: no Multicore Rendering Supertile Cfg");
+       }
+ 
+-      struct V3D71_TILE_RENDERING_MODE_CFG_COMMON cc;
+-      V3D71_TILE_RENDERING_MODE_CFG_COMMON_unpack(vaddr(&v, submit->rcl_start, 1), &cc);
++      struct V3DX(TILE_RENDERING_MODE_CFG_COMMON) cc;
++      V3DX(TILE_RENDERING_MODE_CFG_COMMON_unpack)(vaddr(&v, submit->rcl_start, 1), &cc);
++      uint32_t lw, lh;
++      TILE_LOG2(&v, cc, lw, lh);
++#if V3D_VERSION < 71
++      if (cc.early_depth_stencil_clear) {
++         /* Clear Tile Buffers must leave depth/stencil alone then (v3dvx_cmd_buffer.c) */
++         for (uint32_t i = 0; i < rcl.n; i++) {
++            if (rcl.ops[i] != V3DX(CLEAR_TILE_BUFFERS_opcode)) continue;
++            struct V3DX(CLEAR_TILE_BUFFERS) ct;
++            V3DX(CLEAR_TILE_BUFFERS_unpack)(vaddr(&v, submit->rcl_start + rcl.offsets[i], 1), &ct);
++            if (ct.clear_z_stencil_buffer)
++               ERR(&v, "RCL: depth/stencil cleared early and by Clear Tile Buffers");
++         }
++      }
++#endif
+       if (bin_w && (cc.image_width_pixels != bin_w || cc.image_height_pixels != bin_h ||
+-                    cc.log2_tile_width != bin_lw || cc.log2_tile_height != bin_lh))
++                    lw != bin_lw || lh != bin_lh))
+          ERR(&v, "binning (%ux%u, tile log2 %u/%u) and rendering (%ux%u, %u/%u) configs disagree",
+              bin_w, bin_h, bin_lw, bin_lh, cc.image_width_pixels, cc.image_height_pixels,
+-             cc.log2_tile_width, cc.log2_tile_height);
++             lw, lh);
+    }
+ 
+    /* ---- generic tile list(s) ---- */
+@@ -557,16 +600,16 @@ mf_validate_submit(struct mf_device *dev, const struct mf_submit_cl *submit,
+    v.st->gtl_packets = 0;
+    for (uint32_t li = 0; li < ngtl; li++) {
+       struct walk g;
+-      if (walk_cl(&v, "generic tile list", gtl_start[li], 0, V3D71_RETURN_FROM_SUB_LIST_opcode, &g, NULL, NULL,
++      if (walk_cl(&v, "generic tile list", gtl_start[li], 0, V3DX(RETURN_FROM_SUB_LIST_opcode), &g, NULL, NULL,
+                   NULL)) {
+          v.st->gtl_packets += g.n;
+          if (g.end_addr != gtl_end[li])
+             ERR(&v, "generic tile list: Return at 0x%08x but list end is 0x%08x", g.end_addr, gtl_end[li]);
+-         int i_eol = find_first(&g, V3D71_END_OF_LOADS_opcode);
+-         int i_br = find_first(&g, V3D71_BRANCH_TO_IMPLICIT_TILE_LIST_opcode);
+-         int i_store = find_first(&g, V3D71_STORE_TILE_BUFFER_GENERAL_opcode);
+-         int i_eot = find_first(&g, V3D71_END_OF_TILE_MARKER_opcode);
+-         if (g.n == 0 || g.ops[0] != V3D71_TILE_COORDINATES_IMPLICIT_opcode)
++         int i_eol = find_first(&g, V3DX(END_OF_LOADS_opcode));
++         int i_br = find_first(&g, V3DX(BRANCH_TO_IMPLICIT_TILE_LIST_opcode));
++         int i_store = find_first(&g, V3DX(STORE_TILE_BUFFER_GENERAL_opcode));
++         int i_eot = find_first(&g, V3DX(END_OF_TILE_MARKER_opcode));
++         if (g.n == 0 || g.ops[0] != V3DX(TILE_COORDINATES_IMPLICIT_opcode))
+             ERR(&v, "generic tile list must start with Tile Coordinates Implicit");
+          if (i_eol < 0)
+             ERR(&v, "generic tile list has no End of Loads");
+diff --git a/tests/graphics/renderer_check.c b/tests/graphics/renderer_check.c
+new file mode 100644
+index 0000000..fa71f90
+--- /dev/null
++++ b/tests/graphics/renderer_check.c
+@@ -0,0 +1,41 @@
++/* The decoder's half of test_renderer.c. */
++#include "mfv3d.h"
++#include "mfv3d_offline.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "renderer_check.h"
++
++unsigned check_control_lists(const struct check_job *job, const struct check_buffer *buffers, unsigned count) {
++    static struct mf_offline offline;
++    static struct mf_device dev;
++    if (!dev.devinfo) {
++        mf_offline_init(&offline);
++        if (!mf_device_init(&dev, &mf_offline_ops, &offline)) return 1;
++    }
++    struct mf_bo bos[64], *list[64];
++    memset(bos, 0, sizeof bos);
++    for (unsigned i = 0; i < count; i++) {
++        bos[i].handle = buffers[i].handle;
++        bos[i].offset = buffers[i].va;
++        bos[i].size = buffers[i].size;
++        bos[i].map = buffers[i].bytes;
++        list[i] = &bos[i];
++    }
++    const struct mf_submit_cl submit = {
++        .bcl_start = job->bcl_start, .bcl_end = job->bcl_end, .rcl_start = job->rcl_start, .rcl_end = job->rcl_end,
++        .qma = job->qma, .qms = job->qms, .qts = job->qts,
++    };
++    const char *path = getenv("CLIF_OUT");
++    FILE *out = path ? fopen(path, "a") : NULL;
++    if (out) {
++        mf_clif_dump(&dev, &submit, list, count, out, true);
++        fclose(out);
++    }
++    struct mf_cl_stats stats;
++    const uint32_t errors = mf_validate_submit(&dev, &submit, list, count, &stats, stderr);
++    printf("  %u binning, %u rendering, %u tile list packets, %u draws, %u supertiles, %u errors\n", stats.bcl_packets,
++           stats.rcl_packets, stats.gtl_packets, stats.draws, stats.supertiles, errors);
++    return errors;
++}
+diff --git a/tests/graphics/renderer_check.h b/tests/graphics/renderer_check.h
+new file mode 100644
+index 0000000..00d5dff
+--- /dev/null
++++ b/tests/graphics/renderer_check.h
+@@ -0,0 +1,6 @@
++#pragma once
++#include <stdint.h>
++struct check_buffer { uint32_t handle, va, size; void *bytes; };
++struct check_job { uint32_t bcl_start, bcl_end, rcl_start, rcl_end, qma, qms, qts; };
++/* problems found; writes the control lists to CLIF_OUT if that is set */
++unsigned check_control_lists(const struct check_job *job, const struct check_buffer *buffers, unsigned count);
+diff --git a/tests/graphics/test_byte_dot.c b/tests/graphics/test_byte_dot.c
+index 7c6f063..b82e3c8 100644
+--- a/tests/graphics/test_byte_dot.c
++++ b/tests/graphics/test_byte_dot.c
+@@ -21,7 +21,7 @@ static nir_def *byte_at(nir_builder *b, nir_def *word, unsigned i, bool sign)
+ static bool check(enum variation variant, bool left, bool right)
+ {
+     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+-        &malum_v3d71_options, "byte_dot");
++        &malum_v3d_options, "byte_dot");
+     nir_def *x = nir_load_local_invocation_index(&b);
+     nir_def *y = nir_load_subgroup_invocation(&b);
+     nir_def *other = nir_iadd_imm(&b, x, 23);
+@@ -60,7 +60,7 @@ static bool schedule(void)
+     mf_offline_init(&gpu);
+     if (!mf_device_init(&d, &mf_offline_ops, &gpu)) return false;
+     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+-        &malum_v3d71_options, "signedness");
++        &malum_v3d_options, "signedness");
+     b.shader->info.workgroup_size[0] = 16;
+     b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+     nir_def *i = nir_load_local_invocation_index(&b);
+diff --git a/tests/graphics/test_depth_stencil.c b/tests/graphics/test_depth_stencil.c
+index dc66496..e84d77f 100644
+--- a/tests/graphics/test_depth_stencil.c
++++ b/tests/graphics/test_depth_stencil.c
+@@ -27,41 +27,41 @@ static void transfers(struct mfrp_pass_desc pd, unsigned load, unsigned store, u
+    const uint8_t *p = pass->job.indirect.base;
+    CHECK(mfrp_pass_end(pass, NULL, err, sizeof(err)));
+    CHECK(!mf_validate_submit(&g_dev, &gpu.cl[gpu.cl_count - 1], gpu.bos, gpu.bo_count, NULL, stderr));
+-   CHECK(*p == V3D71_TILE_COORDINATES_IMPLICIT_opcode);
+-   p += V3D71_TILE_COORDINATES_IMPLICIT_length;
++   CHECK(*p == V3DX(TILE_COORDINATES_IMPLICIT_opcode));
++   p += V3DX(TILE_COORDINATES_IMPLICIT_length);
+    const unsigned pitch = pd.depth.pitch / 2;
+    const unsigned rows = pd.depth.height * (pd.samples == 4 ? 2 : 1);
+    const unsigned stencil_layout = stencil_rows % 32 ? V3D_MEMORY_FORMAT_UIF_NO_XOR : V3D_MEMORY_FORMAT_UIF_XOR;
+    const unsigned base = pd.depth.va + pd.depth.offset;
+    for (unsigned i = 0; i < 2; i++) {
+       if (!(load & (1u << i))) continue;
+-      struct V3D71_LOAD_TILE_BUFFER_GENERAL op;
+-      CHECK(*p == V3D71_LOAD_TILE_BUFFER_GENERAL_opcode);
+-      V3D71_LOAD_TILE_BUFFER_GENERAL_unpack(p, &op);
++      struct V3DX(LOAD_TILE_BUFFER_GENERAL) op;
++      CHECK(*p == V3DX(LOAD_TILE_BUFFER_GENERAL_opcode));
++      V3DX(LOAD_TILE_BUFFER_GENERAL_unpack)(p, &op);
+       CHECK(op.buffer_to_load == (i ? STENCIL : Z));
+       CHECK(op.input_image_format == (i ? V3D_OUTPUT_IMAGE_FORMAT_S8 : V3D_OUTPUT_IMAGE_FORMAT_D32F));
+       CHECK(op.address == base + i * pitch * rows);
+       CHECK(op.memory_format == (i ? stencil_layout : V3D_MEMORY_FORMAT_RASTER));
+       CHECK(op.height_in_ub_or_stride == (i ? stencil_rows : pitch));
+       CHECK(op.decimate_mode == (pd.samples == 4 ? V3D_DECIMATE_MODE_ALL_SAMPLES : V3D_DECIMATE_MODE_SAMPLE_0));
+-      p += V3D71_LOAD_TILE_BUFFER_GENERAL_length;
++      p += V3DX(LOAD_TILE_BUFFER_GENERAL_length);
+    }
+-   CHECK(*p == V3D71_END_OF_LOADS_opcode);
+-   p += V3D71_END_OF_LOADS_length;
++   CHECK(*p == V3DX(END_OF_LOADS_opcode));
++   p += V3DX(END_OF_LOADS_length);
+    for (unsigned i = 0; i < 2; i++) {
+       if (!(store & (1u << i))) continue;
+-      struct V3D71_STORE_TILE_BUFFER_GENERAL op;
+-      CHECK(*p == V3D71_STORE_TILE_BUFFER_GENERAL_opcode);
+-      V3D71_STORE_TILE_BUFFER_GENERAL_unpack(p, &op);
++      struct V3DX(STORE_TILE_BUFFER_GENERAL) op;
++      CHECK(*p == V3DX(STORE_TILE_BUFFER_GENERAL_opcode));
++      V3DX(STORE_TILE_BUFFER_GENERAL_unpack)(p, &op);
+       CHECK(op.buffer_to_store == (i ? STENCIL : Z));
+       CHECK(op.output_image_format == (i ? V3D_OUTPUT_IMAGE_FORMAT_S8 : V3D_OUTPUT_IMAGE_FORMAT_D32F));
+       CHECK(op.address == base + i * pitch * rows);
+       CHECK(op.memory_format == (i ? stencil_layout : V3D_MEMORY_FORMAT_RASTER));
+       CHECK(op.height_in_ub_or_stride == (i ? stencil_rows : pitch));
+       CHECK(op.decimate_mode == (pd.samples == 4 ? V3D_DECIMATE_MODE_ALL_SAMPLES : V3D_DECIMATE_MODE_SAMPLE_0));
+-      p += V3D71_STORE_TILE_BUFFER_GENERAL_length;
++      p += V3DX(STORE_TILE_BUFFER_GENERAL_length);
+    }
+-   CHECK(*p == (load == 3 ? V3D71_END_OF_TILE_MARKER_opcode : V3D71_CLEAR_RENDER_TARGETS_opcode));
++   CHECK(*p == (load == 3 ? V3DX(END_OF_TILE_MARKER_opcode) : V3DX(CLEAR_RENDER_TARGETS_opcode)));
+ }
+ 
+ /* Where sample (x, y) of a UIF S8 image is: 8 x 8 samples in a microtile, 2 x 2 microtiles in a
+@@ -234,20 +234,20 @@ int main(void)
+    const uint8_t *p = pass->job.indirect.base;
+    CHECK(mfrp_pass_end(pass, NULL, err, sizeof(err)));
+    CHECK(!mf_validate_submit(&g_dev, &gpu.cl[gpu.cl_count - 1], gpu.bos, gpu.bo_count, NULL, stderr));
+-   CHECK(*p == V3D71_TILE_COORDINATES_IMPLICIT_opcode);
+-   p += V3D71_TILE_COORDINATES_IMPLICIT_length;
+-   struct V3D71_LOAD_TILE_BUFFER_GENERAL ld;
+-   CHECK(*p == V3D71_LOAD_TILE_BUFFER_GENERAL_opcode);
+-   V3D71_LOAD_TILE_BUFFER_GENERAL_unpack(p, &ld);
++   CHECK(*p == V3DX(TILE_COORDINATES_IMPLICIT_opcode));
++   p += V3DX(TILE_COORDINATES_IMPLICIT_length);
++   struct V3DX(LOAD_TILE_BUFFER_GENERAL) ld;
++   CHECK(*p == V3DX(LOAD_TILE_BUFFER_GENERAL_opcode));
++   V3DX(LOAD_TILE_BUFFER_GENERAL_unpack)(p, &ld);
+    CHECK(ld.buffer_to_load == STENCIL && ld.input_image_format == V3D_OUTPUT_IMAGE_FORMAT_S8);
+    CHECK(ld.memory_format == V3D_MEMORY_FORMAT_UIF_NO_XOR && ld.height_in_ub_or_stride == 10);
+    CHECK(ld.address == bo->offset + 65536);
+-   p += V3D71_LOAD_TILE_BUFFER_GENERAL_length;
+-   CHECK(*p == V3D71_END_OF_LOADS_opcode);
+-   p += V3D71_END_OF_LOADS_length;
+-   struct V3D71_STORE_TILE_BUFFER_GENERAL st;
+-   CHECK(*p == V3D71_STORE_TILE_BUFFER_GENERAL_opcode);
+-   V3D71_STORE_TILE_BUFFER_GENERAL_unpack(p, &st);
++   p += V3DX(LOAD_TILE_BUFFER_GENERAL_length);
++   CHECK(*p == V3DX(END_OF_LOADS_opcode));
++   p += V3DX(END_OF_LOADS_length);
++   struct V3DX(STORE_TILE_BUFFER_GENERAL) st;
++   CHECK(*p == V3DX(STORE_TILE_BUFFER_GENERAL_opcode));
++   V3DX(STORE_TILE_BUFFER_GENERAL_unpack)(p, &st);
+    CHECK(st.buffer_to_store == STENCIL && st.output_image_format == V3D_OUTPUT_IMAGE_FORMAT_S8);
+    CHECK(st.memory_format == V3D_MEMORY_FORMAT_UIF_NO_XOR && st.height_in_ub_or_stride == 10);
+    CHECK(st.address == bo->offset + 65536);
+diff --git a/tests/graphics/test_draw.c b/tests/graphics/test_draw.c
+index 75c32f2..9f04ad4 100644
+--- a/tests/graphics/test_draw.c
++++ b/tests/graphics/test_draw.c
+@@ -7,6 +7,9 @@
+ #include "renderer/texture.h"
+ #include "encoder/mesh.h"
+ 
++// Exact V3D 7.1 bytes and sizes. test_renderer.c decodes what the renderer makes for either version.
++#define assert71(x) assert(V3D_VERSION < 71 || (x))
++
+ static uint8_t commands[256];
+ static _Alignas(32) uint32_t data[256];
+ static const uint32_t constants[44] = { 0x1234, 0x5678 };
+@@ -31,12 +34,13 @@ static void test_draw(unsigned width) {
+         .bindings = { constants, { 0x330000, 0x440000 } },
+     };
+     assert(malum_draw(&ctx, draw));
+-    assert(ctx.pass.draws == 1 && ctx.pass.indirect_bytes == 544);
++    assert(ctx.pass.draws == 1);
++    assert71(ctx.pass.indirect_bytes == 544);
+     // Clockwise triangles, depth always, premultiplied alpha, four attributes.
+     const uint8_t state[] = {
+         0x60, 7, 0x70, 0x88, 0x53, 1, 0x54, 0x10, 7, 0x71, 1, 0x40, 0xc4, 1, 0x50, 0
+     };
+-    assert(!memcmp(commands, state, sizeof state));
++    assert71(!memcmp(commands, state, sizeof state));
+     const uint8_t *tail = commands + sizeof state;
+     if (width) {
+         const uint8_t indexed[] = { 0x2c, 0, 0, 0x30, 0, 0, 2, 0, 0,
+@@ -50,17 +54,19 @@ static void test_draw(unsigned width) {
+     }
+     const unsigned offsets[] = { 0, 12, 24, 40 };
+     for (unsigned i = 0; i < 4; i++) {
+-        const uint32_t *attribute = data + 480 / 4 + 4 * i;
++        const uint32_t *attribute = data + (ctx.pass.indirect_bytes - 64) / 4 + 4 * i;
+         assert(attribute[0] == draw.vertex + offsets[i]);
+         assert(attribute[2] == 48 && attribute[3] == draw.limit);
+     }
+     assert(!malum_draw(&ctx, draw)); // less than 256 bytes left in the CL
+-    assert(ctx.pass.draws == 1 && ctx.pass.indirect_bytes == 544);
++    assert(ctx.pass.draws == 1);
++    assert71(ctx.pass.indirect_bytes == 544);
+ 
+     ctx = context();
+     ctx.indirect.size = 543;
+     assert(!malum_draw(&ctx, draw));
+-    assert(ctx.pass.indirect_bytes == 448 && ctx.pass.binning.cur == commands && !ctx.pass.draws);
++    assert71(ctx.pass.indirect_bytes == 448);
++    assert(ctx.pass.binning.cur == commands && !ctx.pass.draws);
+     draw.index_width = 2;
+     draw.index = 0;
+     ctx = context();
+@@ -72,6 +78,7 @@ static void test_compute(void) {
+     const MalumBindings bindings = { constants, { 10, 11, 12 } };
+     ctx.pass.indirect_bytes = 1;
+     assert(malum_uniforms(&ctx, &malum_cs_saxpy_f32, &bindings) == 0x500004);
++    if (V3D_VERSION < 71) return; // the order of the uniforms is the compiler's
+     const uint32_t expected[] = { 0xffff, 0, 26, 0x1234, 0x5678, 12, 11, 12, 10, 0 };
+     assert(!memcmp(data + 1, expected, sizeof expected));
+     assert(ctx.pass.indirect_bytes == 48 && data[11] == 0xcccccccc);
+@@ -86,9 +93,12 @@ static void test_textures(void) {
+     assert(t.last_level == 4 && t.xor_rows && t.rows == 32);
+     assert(s.base == 176128 && s.bytes == 704512);
+     MalumTfuJob req = malum_transfer(t, 0x400000, 0x456000, 512);
+-    assert(req.ioc == 0x207040 && req.ios == 0x01000200);
+-    assert(req.icfg == 0x40000 && req.iis == 512);
+-    assert(req.ioa == 0x456000 && req.iia == 0x400000);
++    assert71(req.ioc == 0x207040);
++    assert71(req.icfg == 0x40000 && req.ioa == 0x456000);
++    // V3D 4.2: five levels of RGBA8 from raster, no padding; UIF with XOR in the address
++    assert(V3D_VERSION >= 71 || (!req.ioc && req.icfg == ((TEXTURE_DATA_FORMAT_RGBA8 << 9) | 4 << 5) &&
++                                 req.ioa == (0x456000 | 7 << 3)));
++    assert(req.ios == 0x01000200 && req.iis == 512 && req.iia == 0x400000);
+ 
+     // Narrow surface with a partial last block row and three smaller levels.
+     t = malum_texture(8, 514, 3);
+@@ -104,9 +114,15 @@ static void test_textures(void) {
+     ctx.indirect.size = 96;
+     assert(malum_sampler(&ctx, t, 0x456000, true, true, false, &image, &filter));
+     assert(ctx.pass.indirect_bytes == 96 && image == 0x500020 && filter == 0x500040);
++#if V3D_VERSION >= 71
+     const uint8_t expected[] = {
+         0, 0x60, 0x45, 0, 1, 0, 0, 0x20, 0, 2, 0x42, 0, 0x40, 0xa8, 0xb1, 3, 0x40
+     };
++#else // no exchange bit (32): the swizzles (108..119) read blue for red and red for blue
++    const uint8_t expected[] = {
++        0, 0x60, 0x45, 0, 0, 0, 0, 0x20, 0, 2, 0x42, 0, 0x40, 0xc8, 0xa9, 3, 0x40
++    };
++#endif
+     const uint8_t sampling[] = { 8, 0, 0, 0x30, 0, 0, 0x40, 0x60 };
+     assert(!memcmp(data + 8, expected, sizeof expected));
+     assert(!memcmp(data + 16, sampling, sizeof sampling));
+@@ -143,12 +159,13 @@ static void test_pass(void) {
+     assert(!memcmp(clip + 1, clipped, sizeof clipped));
+     const MalumClBatch clear = malum_batch(&ctx);
+     assert(!clear.cl.bcl_start && !clear.cl.bcl_end && !clear.post_sync_count);
+-    assert(clear.cl.rcl_start == 0x200100 && clear.cl.rcl_end == 0x20045d);
++    assert(clear.cl.rcl_start == 0x200100);
++    assert71(clear.cl.rcl_end == 0x20045d);
+     assert(clear.pre_sync_count == 3 && clear.pre_sync_handles[2] == 3);
+     const uint8_t tile[] = {
+         0x7d, 0x1a, 0x1d, 0, 0xb0, 1, 0, 0, 1, 0, 4, 0, 0, 0x70, 0, 0x19, 0x1b, 0x12
+     };
+-    assert(!memcmp(render, tile, sizeof tile));
++    assert71(!memcmp(render, tile, sizeof tile));
+     assert(malum_begin_pass(&ctx, (MalumRenderTarget){0x700000, 7, 2172, 3024, 8688, 15397, true, false}));
+     malum_clip(&ctx, 1, 1, 1, 1);
+     ctx.pass.draws = 1;
+@@ -156,7 +173,8 @@ static void test_pass(void) {
+     for (unsigned i = 0; i < 38; i++) malum_reference(&ctx, 100 + i);
+     const MalumClBatch draw = malum_batch(&ctx);
+     assert(draw.cl.bcl_start == 0x100000 && draw.cl.bcl_end == 0x100053);
+-    assert(draw.cl.rcl_start == 0x200100 && draw.cl.rcl_end == 0x20039d);
++    assert(draw.cl.rcl_start == 0x200100);
++    assert71(draw.cl.rcl_end == 0x20039d);
+     assert(draw.pre_sync_count == 32 && draw.pre_sync_handles[31] == 126);
+     assert(draw.pre_sync_handles[3] == 4 && draw.pre_sync_handles[4] == 7);
+     assert(draw.post_sync_count == 1 && draw.post_sync_handles[0] == 7);
+@@ -313,7 +331,7 @@ static void test_record_revision(void) {
+ }
+ 
+ int main(void) {
+-    test_record_revision();
++    if (V3D_VERSION >= 71) test_record_revision();
+     test_output();
+     desktop_inputs();
+     test_mesh_input();
+diff --git a/tests/graphics/test_fb_fetch.c b/tests/graphics/test_fb_fetch.c
+index 796a7db..b0b3e48 100644
+--- a/tests/graphics/test_fb_fetch.c
++++ b/tests/graphics/test_fb_fetch.c
+@@ -66,7 +66,7 @@ static void walk(uint32_t start, uint32_t end, void (*fn)(const uint8_t *, struc
+       CHECK(va_ptr(addr, len));
+       fn(p, r);
+       addr += len;
+-      if (*p == V3D71_END_OF_RENDERING_opcode) break;
++      if (*p == V3DX(END_OF_RENDERING_opcode)) break;
+    }
+ }
+ 
+@@ -74,15 +74,15 @@ static uint32_t gtl_start, gtl_end;
+ 
+ static void tile_list_packet(const uint8_t *p, struct job_record *r)
+ {
+-   if (*p == V3D71_LOAD_TILE_BUFFER_GENERAL_opcode) {
+-      struct V3D71_LOAD_TILE_BUFFER_GENERAL op;
+-      V3D71_LOAD_TILE_BUFFER_GENERAL_unpack(p, &op);
++   if (*p == V3DX(LOAD_TILE_BUFFER_GENERAL_opcode)) {
++      struct V3DX(LOAD_TILE_BUFFER_GENERAL) op;
++      V3DX(LOAD_TILE_BUFFER_GENERAL_unpack)(p, &op);
+       if (op.buffer_to_load != RENDER_TARGET_0) return;
+       r->load = (struct tile_op){op.address, op.input_image_format, op.decimate_mode};
+       r->nload++;
+-   } else if (*p == V3D71_STORE_TILE_BUFFER_GENERAL_opcode) {
+-      struct V3D71_STORE_TILE_BUFFER_GENERAL op;
+-      V3D71_STORE_TILE_BUFFER_GENERAL_unpack(p, &op);
++   } else if (*p == V3DX(STORE_TILE_BUFFER_GENERAL_opcode)) {
++      struct V3DX(STORE_TILE_BUFFER_GENERAL) op;
++      V3DX(STORE_TILE_BUFFER_GENERAL_unpack)(p, &op);
+       if (op.buffer_to_store != RENDER_TARGET_0) return;
+       CHECK(r->nstore < 2);
+       r->store[r->nstore++] = (struct tile_op){op.address, op.output_image_format, op.decimate_mode};
+@@ -91,29 +91,29 @@ static void tile_list_packet(const uint8_t *p, struct job_record *r)
+ 
+ static void render_packet(const uint8_t *p, struct job_record *r)
+ {
+-   if (*p == V3D71_START_ADDRESS_OF_GENERIC_TILE_LIST_opcode) {
+-      struct V3D71_START_ADDRESS_OF_GENERIC_TILE_LIST g;
+-      V3D71_START_ADDRESS_OF_GENERIC_TILE_LIST_unpack(p, &g);
++   if (*p == V3DX(START_ADDRESS_OF_GENERIC_TILE_LIST_opcode)) {
++      struct V3DX(START_ADDRESS_OF_GENERIC_TILE_LIST) g;
++      V3DX(START_ADDRESS_OF_GENERIC_TILE_LIST_unpack)(p, &g);
+       gtl_start = g.start;
+       gtl_end = g.end;
+       return;
+    }
+-   if (*p != V3D71_TILE_RENDERING_MODE_CFG_COMMON_opcode) return;
++   if (*p != V3DX(TILE_RENDERING_MODE_CFG_COMMON_opcode)) return;
+    /* The configurations share one opcode; the sub-id tells them apart. */
+-   uint8_t part1[V3D71_TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1_length];
+-   const struct V3D71_TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1 header = {
+-      V3D71_TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1_header};
+-   V3D71_TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1_pack(NULL, part1, &header);
+-   uint8_t common[V3D71_TILE_RENDERING_MODE_CFG_COMMON_length];
+-   const struct V3D71_TILE_RENDERING_MODE_CFG_COMMON common_header = {V3D71_TILE_RENDERING_MODE_CFG_COMMON_header};
+-   V3D71_TILE_RENDERING_MODE_CFG_COMMON_pack(NULL, common, &common_header);
++   uint8_t part1[V3DX(TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1_length)];
++   const struct V3DX(TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1) header = {
++      V3DX(TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1_header)};
++   V3DX(TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1_pack)(NULL, part1, &header);
++   uint8_t common[V3DX(TILE_RENDERING_MODE_CFG_COMMON_length)];
++   const struct V3DX(TILE_RENDERING_MODE_CFG_COMMON) common_header = {V3DX(TILE_RENDERING_MODE_CFG_COMMON_header)};
++   V3DX(TILE_RENDERING_MODE_CFG_COMMON_pack)(NULL, common, &common_header);
+    if ((p[1] & 7) == (common[1] & 7)) {
+-      struct V3D71_TILE_RENDERING_MODE_CFG_COMMON c;
+-      V3D71_TILE_RENDERING_MODE_CFG_COMMON_unpack(p, &c);
++      struct V3DX(TILE_RENDERING_MODE_CFG_COMMON) c;
++      V3DX(TILE_RENDERING_MODE_CFG_COMMON_unpack)(p, &c);
+       r->msaa = c.multisample_mode_4x;
+    } else if ((p[1] & 7) == (part1[1] & 7)) {
+-      struct V3D71_TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1 rt;
+-      V3D71_TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1_unpack(p, &rt);
++      struct V3DX(TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1) rt;
++      V3DX(TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1_unpack)(p, &rt);
+       if (rt.render_target_number) return;
+       r->type = rt.internal_type_and_clamping;
+       r->bpp = rt.internal_bpp;
+diff --git a/tests/graphics/test_merge.c b/tests/graphics/test_merge.c
+index 1392ffe..bbb78ef 100644
+--- a/tests/graphics/test_merge.c
++++ b/tests/graphics/test_merge.c
+@@ -9,7 +9,10 @@
+ #define __gen_address_offset(reloc) (*(reloc))
+ #define __gen_emit_reloc(cl, reloc)
+ #define __gen_unpack_address(cl, s, e) (__gen_unpack_uint(cl, s, e) << (31 - (e - s)))
++#ifndef V3D_VERSION
+ #define V3D_VERSION 71
++#endif
++#include "broadcom/common/v3d_macros.h"
+ #include "broadcom/cle/v3dx_pack.h"
+ 
+ int mfws_init_backend(const struct mf_backend_ops *ops, void *backend, const char *log_path,
+@@ -189,12 +192,12 @@ static bool stores_at(const struct mf_submit_cl *s, uint32_t address) {
+     const uint8_t *p = bo ? (const uint8_t *)bo->map + (s->rcl_start - bo->offset) : NULL;
+     for (uint32_t i = 0, len; p && i < s->rcl_end - s->rcl_start; i += len) {
+         if (!(len = packet_length(p[i]))) return false;
+-        if (p[i] != V3D71_START_ADDRESS_OF_GENERIC_TILE_LIST_opcode) continue;
++        if (p[i] != V3DX(START_ADDRESS_OF_GENERIC_TILE_LIST_opcode)) continue;
+         const struct mf_bo *g = bo_at(word(p + i + 1));
+         const uint8_t *q = (const uint8_t *)g->map + (word(p + i + 1) - g->offset);
+-        for (uint32_t k = 0, l; (l = packet_length(q[k])) && q[k] != V3D71_RETURN_FROM_SUB_LIST_opcode;
++        for (uint32_t k = 0, l; (l = packet_length(q[k])) && q[k] != V3DX(RETURN_FROM_SUB_LIST_opcode);
+              k += l)
+-            if (q[k] == V3D71_STORE_TILE_BUFFER_GENERAL_opcode && word(q + k + l - 4) == address) return true;
++            if (q[k] == V3DX(STORE_TILE_BUFFER_GENERAL_opcode) && word(q + k + l - 4) == address) return true;
+     }
+     return false;
+ }
+@@ -213,37 +216,42 @@ static void render(const struct mf_submit_cl *s, const struct mf_bo *snap) {
+             FAIL("render list: opcode %u", p[i]);
+             return;
+         }
+-        if (p[i] == V3D71_TILE_RENDERING_MODE_CFG_COMMON_opcode && (p[i + 1] & 7) == 0) {
+-            struct V3D71_TILE_RENDERING_MODE_CFG_COMMON c;
+-            V3D71_TILE_RENDERING_MODE_CFG_COMMON_unpack(p + i, &c);
++        if (p[i] == V3DX(TILE_RENDERING_MODE_CFG_COMMON_opcode) && (p[i + 1] & 7) == 0) {
++            struct V3DX(TILE_RENDERING_MODE_CFG_COMMON) c;
++            V3DX(TILE_RENDERING_MODE_CFG_COMMON_unpack)(p + i, &c);
++#if V3D_VERSION >= 71
+             tile_w = 8u << c.log2_tile_width, tile_h = 8u << c.log2_tile_height;
+-        } else if (p[i] == V3D71_MULTICORE_RENDERING_SUPERTILE_CFG_opcode) {
+-            struct V3D71_MULTICORE_RENDERING_SUPERTILE_CFG c;
+-            V3D71_MULTICORE_RENDERING_SUPERTILE_CFG_unpack(p + i, &c);
++#else
++            v3d_choose_tile_size(g_dev.devinfo, c.number_of_render_targets, c.maximum_bpp_of_all_render_targets, 0,
++                                 c.multisample_mode_4x, c.double_buffer_in_non_ms_mode, &tile_w, &tile_h);
++#endif
++        } else if (p[i] == V3DX(MULTICORE_RENDERING_SUPERTILE_CFG_opcode)) {
++            struct V3DX(MULTICORE_RENDERING_SUPERTILE_CFG) c;
++            V3DX(MULTICORE_RENDERING_SUPERTILE_CFG_unpack)(p + i, &c);
+             sw = c.supertile_width_in_tiles * tile_w, sh = c.supertile_height_in_tiles * tile_h;
+-        } else if (p[i] == V3D71_START_ADDRESS_OF_GENERIC_TILE_LIST_opcode) {
++        } else if (p[i] == V3DX(START_ADDRESS_OF_GENERIC_TILE_LIST_opcode)) {
+             const struct mf_bo *g = bo_at(word(p + i + 1));
+             const uint8_t *q = (const uint8_t *)g->map + (word(p + i + 1) - g->offset);
+             load = store = copy = repeat = false;
+-            for (uint32_t k = 0, l; q[k] != V3D71_RETURN_FROM_SUB_LIST_opcode; k += l) {
++            for (uint32_t k = 0, l; q[k] != V3DX(RETURN_FROM_SUB_LIST_opcode); k += l) {
+                 if (!(l = packet_length(q[k]))) {
+                     FAIL("tile list: opcode %u", q[k]);
+                     return;
+                 }
+                 /* the address is the last field of both */
+                 const uint32_t at = l > 4 ? word(q + k + l - 4) : 0;
+-                load |= q[k] == V3D71_LOAD_TILE_BUFFER_GENERAL_opcode && at == picture;
+-                store |= q[k] == V3D71_STORE_TILE_BUFFER_GENERAL_opcode && at == picture;
+-                copy |= q[k] == V3D71_STORE_TILE_BUFFER_GENERAL_opcode && at == twin;
+-                if (snap && q[k] == V3D71_STORE_TILE_BUFFER_GENERAL_opcode && at == (uint32_t)snap->offset) {
+-                    struct V3D71_STORE_TILE_BUFFER_GENERAL t;
+-                    V3D71_STORE_TILE_BUFFER_GENERAL_unpack(q + k, &t);
++                load |= q[k] == V3DX(LOAD_TILE_BUFFER_GENERAL_opcode) && at == picture;
++                store |= q[k] == V3DX(STORE_TILE_BUFFER_GENERAL_opcode) && at == picture;
++                copy |= q[k] == V3DX(STORE_TILE_BUFFER_GENERAL_opcode) && at == twin;
++                if (snap && q[k] == V3DX(STORE_TILE_BUFFER_GENERAL_opcode) && at == (uint32_t)snap->offset) {
++                    struct V3DX(STORE_TILE_BUFFER_GENERAL) t;
++                    V3DX(STORE_TILE_BUFFER_GENERAL_unpack)(q + k, &t);
+                     repeat = true;
+                     g_snap_pitch = t.height_in_ub_or_stride;
+                 }
+             }
+             any |= load || store;
+-        } else if (p[i] == V3D71_SUPERTILE_COORDINATES_opcode) {
++        } else if (p[i] == V3DX(SUPERTILE_COORDINATES_opcode)) {
+             const uint32_t x0 = p[i + 1] * sw, y0 = p[i + 2] * sh;
+             const uint32_t x1 = x0 + sw < W ? x0 + sw : W, y1 = y0 + sh < H ? y0 + sh : H;
+             if (snap && !repeat) FAIL("a repeated job without a store");
+diff --git a/tests/graphics/test_occlusion.c b/tests/graphics/test_occlusion.c
+index 47a7875..d24bbfa 100644
+--- a/tests/graphics/test_occlusion.c
++++ b/tests/graphics/test_occlusion.c
+@@ -52,12 +52,12 @@ static bool submit(void *ctx, const struct mf_submit_cl *s) {
+         struct v3d_group *packet = p ? v3d_spec_find_instruction(spec, p) : NULL;
+         CHECK(packet);
+         at += v3d_group_get_length(packet);
+-        if (*p == V3D71_OCCLUSION_QUERY_COUNTER_opcode) {
++        if (*p == V3DX(OCCLUSION_QUERY_COUNTER_opcode)) {
+             memcpy(&counter, p + 1, sizeof(counter));
+             packets++;
+             /* 4-byte counters, 16 to a group, every group on 1024 bytes, synchronised after the job */
+             if (counter && (counter % 4 || counter % 1024 >= 64 || !memory(s, counter, true))) misplaced++;
+-        } else if (*p == V3D71_VERTEX_ARRAY_PRIMS_opcode) {
++        } else if (*p == V3DX(VERTEX_ARRAY_PRIMS_opcode)) {
+             if (counter && !misplaced) {
+                 uint32_t v;
+                 memcpy(&v, memory(s, counter, true), sizeof(v));
+diff --git a/tests/graphics/test_packets.c b/tests/graphics/test_packets.c
+index dfcf58b..b2579c5 100644
+--- a/tests/graphics/test_packets.c
++++ b/tests/graphics/test_packets.c
+@@ -4,25 +4,25 @@
+ #include "renderer/packets.h"
+ 
+ static void viewport(void) {
+-    uint8_t bytes[V3D71_VIEWPORT_OFFSET_length];
+-    struct V3D71_VIEWPORT_OFFSET offset = {
+-        V3D71_VIEWPORT_OFFSET_header,
++    uint8_t bytes[MALUM_V3D(VIEWPORT_OFFSET_length)];
++    struct MALUM_V3D(VIEWPORT_OFFSET) offset = {
++        MALUM_V3D(VIEWPORT_OFFSET_header),
+         .coarse_x = -1, .fine_x = 1.5f,
+         .coarse_y = 2, .fine_y = 1.0f / 512,
+     };
+-    V3D71_VIEWPORT_OFFSET_pack(NULL, bytes, &offset);
++    MALUM_V3D(VIEWPORT_OFFSET_pack)(NULL, bytes, &offset);
+     const uint8_t expected[] = {108, 0x80, 1, 0xc0, 0xff, 1, 0, 0x80, 0};
+     _Static_assert(sizeof(bytes) == sizeof(expected), "viewport packet length");
+     assert(!memcmp(expected, bytes, sizeof(bytes)));
+ }
+ 
+ static void sampler(void) {
+-    struct V3D71_SAMPLER_STATE s = {
++    struct MALUM_V3D(SAMPLER_STATE) s = {
+         .min_level_of_detail = 1.25f, .max_level_of_detail = 2.5f,
+         .fixed_bias = -1.0f / 512, .border_color_word_3 = 0xffaabbcc,
+     };
+-    uint8_t bytes[V3D71_SAMPLER_STATE_length];
+-    V3D71_SAMPLER_STATE_pack(NULL, bytes, &s);
++    uint8_t bytes[MALUM_V3D(SAMPLER_STATE_length)];
++    MALUM_V3D(SAMPLER_STATE_pack)(NULL, bytes, &s);
+     const uint8_t expected[24] = {
+         0, 0x40, 1, 0x28, 0xff, 0xff, [20] = 0xcc, 0xbb, 0xaa, 0xff
+     };
+diff --git a/tests/graphics/test_probe.c b/tests/graphics/test_probe.c
+index 2fff434..da51511 100644
+--- a/tests/graphics/test_probe.c
++++ b/tests/graphics/test_probe.c
+@@ -3,7 +3,7 @@
+ #include "../../malum-kext/v3d_jobs.h"
+ 
+ static size_t length = sizeof(MalumGpuInfo);
+-static unsigned words = MALUM_QUEUE_WORDS, version = 71;
++static unsigned words = MALUM_QUEUE_WORDS, version = V3D_VERSION;
+ static int status;
+ 
+ static int info_reply(unsigned selector, MalumGpuInfo *out, size_t *size) {
+@@ -33,6 +33,6 @@ int main(void) {
+     --length;
+     assert(!malum_probe_gpu(1, &info));
+     ++length;
+-    version = 42;
++    version = V3D_VERSION == 71 ? 42 : 71;
+     assert(!malum_probe_gpu(1, &info));
+ }
+diff --git a/tests/graphics/test_renderer.c b/tests/graphics/test_renderer.c
+new file mode 100644
+index 0000000..0ecc862
+--- /dev/null
++++ b/tests/graphics/test_renderer.c
+@@ -0,0 +1,96 @@
++// Run the fixed Metal renderer against a user client in host memory and walk every control list it submits
++// with Mesa's decoder (command_decoder.c), for the V3D version it was compiled for: packets, shader records,
++// programs, uniforms, textures and addresses. renderer_check.c is the decoder's side; the two halves use
++// different packet headers and share only this file's few declarations.
++#include <IOKit/IOKitLib.h>
++#include <assert.h>
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "../../malum-kext/v3d_jobs.h"
++#include "renderer_check.h"
++
++static struct check_buffer buffers[64];
++static unsigned count, submitted;
++
++static int scalar(unsigned method, const uint64_t *input, unsigned n, uint64_t *out, uint32_t *words) {
++    (void)words;
++    assert(n >= 1);
++    if (method == MALUM_CREATE_BUFFER) {
++        assert(count < 64);
++        struct check_buffer *b = &buffers[count];
++        *b = (struct check_buffer){count + 1, 0x1000000u * (count + 1), (uint32_t)*input, calloc(1, *input)};
++        out[0] = b->handle;
++        out[1] = b->va;
++        out[2] = b->size;
++        ++count;
++    }
++    return 0;
++}
++static int mapping(unsigned handle, mach_vm_address_t *address) {
++    *address = (uintptr_t)buffers[handle - 1].bytes;
++    return 0;
++}
++static int method(unsigned selector, const void *input, size_t size, uint64_t *time, uint32_t *words) {
++    (void)words;
++    const MalumClJob *job = selector == MALUM_SUBMIT_BATCH ? &((const MalumClBatch *)input)->cl : input;
++    assert(selector == MALUM_SUBMIT_BATCH ? size == sizeof(MalumClBatch)
++                                          : selector == MALUM_SUBMIT_CL && size == sizeof *job);
++    *time = 1;
++    ++submitted;
++    const struct check_job j = {job->bcl_start, job->bcl_end, job->rcl_start, job->rcl_end,
++                                job->qma, job->qms, job->qts};
++    return check_control_lists(&j, buffers, count) ? -1 : 0;
++}
++#define IOConnectCallScalarMethod(c, s, p, n, o, count) scalar(s, p, n, o, count)
++#define IOConnectMapMemory64(c, h, task, a, sz, f) ((void)(sz), mapping(h, a))
++#define IOConnectCallMethod(c, s, a, b, p, n, t, count, ...) method(s, p, n, t, count)
++#include "desktop_gpu.h"
++#include "renderer/compute.h"
++#include "renderer/texture.h"
++
++static MalumGpuBuffer memory(uint32_t bytes) {
++    MalumGpuBuffer b;
++    assert(malum_allocate(1, &b, bytes));
++    return b;
++}
++
++int main(void) {
++    static MalumRenderer ctx;
++    const MalumGpuInfo info = {.ver = V3D_VERSION, .iprev = V3D_VERSION >= 71 ? 7 : 14};
++    assert(malum_initialize(&ctx, 1, &info));
++    const uint32_t width = 1920, height = 1080;
++    const MalumGpuBuffer screen = memory(4 * width * height), image = memory(1 << 20), alpha = memory(1 << 20);
++    MalumRenderTarget target = {screen.gpuVa, screen.handle, width, height, 4 * width, 0xff336699, false, false};
++
++    MalumClearState state = {0};
++    double seconds = 0;
++    assert(malum_clear(&state, 1, target, &seconds) && submitted == 1);
++
++    uint32_t values[44];
++    for (unsigned i = 0; i < 44; ++i) values[i] = fui(1.0f + i);
++    for (unsigned pass = 0; pass < 2; ++pass) {
++        target.load = target.depth = pass;
++        assert(malum_begin_pass(&ctx, target));
++        for (int pipe = 0; pipe < MALUM_PIPELINE_COUNT; ++pipe) {
++            const bool mesh = pipe >= MALUM_MESH_LIT, sampled = pipe == MALUM_QUAD_SAMPLER || pipe == MALUM_MESH_SAMPLER;
++            MalumBindings bind = {values, {image.gpuVa, alpha.gpuVa, screen.gpuVa}};
++            const MalumTexture t = malum_texture(256, 256, malum_mip_count(256, 256));
++            if (sampled)
++                assert(malum_sampler(&ctx, t, image.gpuVa + malum_surface(t).base, pass, true, !pass, &bind.storage[0],
++                                     &bind.storage[1]));
++            MalumDraw draw = {
++                .pipe = pipe, .layout = mesh ? &malum_mesh : &malum_quad, .vertex = ctx.vertices.gpuVa,
++                .limit = 6, .count = 6, .blend = pipe % 3, .cull = pipe & 1, .depth = mesh && pass,
++                .write_depth = mesh && pass, .bindings = bind,
++            };
++            if (pipe & 1) draw.index = ctx.indirect.gpuVa, draw.index_bytes = 64, draw.index_width = pass ? 2 : 4;
++            assert(malum_draw(&ctx, draw));
++        }
++        assert(malum_end_pass(&ctx, NULL));
++    }
++    assert(submitted == 3);
++    printf("PASS V3D %d renderer: a clear and two passes of %d pipelines decode and validate\n", V3D_VERSION,
++           MALUM_PIPELINE_COUNT);
++}
+diff --git a/tests/graphics/test_resources.c b/tests/graphics/test_resources.c
+index c5493b1..c39df74 100644
+--- a/tests/graphics/test_resources.c
++++ b/tests/graphics/test_resources.c
+@@ -190,7 +190,7 @@ static void clear_test(void) {
+ 
+ int main(void) {
+     MalumRenderer ctx;
+-    MalumGpuInfo info = {.ver = 71};
++    MalumGpuInfo info = {.ver = V3D_VERSION};
+     assert(!malum_initialize(&ctx, 1, &info) && !allocations);
+     info.iprev = 7;
+     assert(!malum_initialize(&ctx, 0, &info) && !ctx.initialized && !allocations);
+diff --git a/tests/graphics/test_targets.c b/tests/graphics/test_targets.c
+index 4ac6ce1..e6ee391 100644
+--- a/tests/graphics/test_targets.c
++++ b/tests/graphics/test_targets.c
+@@ -160,29 +160,29 @@ static void targets(void) {
+         struct mfrp_pipeline *p = mfrp_pipeline_create(&d, err, sizeof(err));
+         CHECK(p);
+         const struct mf_submit_cl *s = run(p, t[i].metal, t[i].cpp, t[i].clear, 3, 0, false);
+-        struct V3D71_TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1 one = {0};
++        struct V3DX(TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1) one = {0};
+         /* every packet of the tile rendering mode has the same opcode; the kind is in its low bits */
+         const uint8_t *q;
+-        for (uint32_t at = s->rcl_start;; at += V3D71_TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1_length) {
+-            q = find(at, s->rcl_end, V3D71_TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1_opcode);
++        for (uint32_t at = s->rcl_start;; at += V3DX(TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1_length)) {
++            q = find(at, s->rcl_end, V3DX(TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1_opcode));
+             CHECK(q);
+             if ((q[1] & 7) == 2) break;
+         }
+-        V3D71_TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1_unpack(q, &one);
++        V3DX(TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1_unpack)(q, &one);
+         snprintf(err, sizeof(err), "format %u: type %u, %u, clear %08x", t[i].metal,
+                  one.internal_type_and_clamping, one.internal_bpp, one.clear_color_low_bits);
+         CHECK((unsigned)one.internal_type_and_clamping == t[i].type);
+         CHECK(1u << one.internal_bpp == t[i].words);
+         CHECK(one.clear_color_low_bits == t[i].low);
+-        struct V3D71_STORE_TILE_BUFFER_GENERAL st = {0};
+-        q = find(s->rcl_start, s->rcl_end, V3D71_START_ADDRESS_OF_GENERIC_TILE_LIST_opcode);
++        struct V3DX(STORE_TILE_BUFFER_GENERAL) st = {0};
++        q = find(s->rcl_start, s->rcl_end, V3DX(START_ADDRESS_OF_GENERIC_TILE_LIST_opcode));
+         CHECK(q);
+         uint32_t from, to;
+         memcpy(&from, q + 1, 4);
+         memcpy(&to, q + 5, 4);
+-        q = find(from, to, V3D71_STORE_TILE_BUFFER_GENERAL_opcode);
++        q = find(from, to, V3DX(STORE_TILE_BUFFER_GENERAL_opcode));
+         CHECK(q);
+-        V3D71_STORE_TILE_BUFFER_GENERAL_unpack(q, &st);
++        V3DX(STORE_TILE_BUFFER_GENERAL_unpack)(q, &st);
+         CHECK((unsigned)st.output_image_format == t[i].image && !st.r_b_swap && !st.channel_reverse);
+         CHECK(st.height_in_ub_or_stride == 64 * t[i].cpp);
+         mfrp_pipeline_destroy(p);
+@@ -202,10 +202,10 @@ static void float_blend(void) {
+             struct mfrp_pipeline *p = mfrp_pipeline_create(&d, err, sizeof(err));
+             CHECK(p);
+             const struct mf_submit_cl *s = run(p, format[i], cpp[i], kNone, 3, 0, false);
+-            const uint8_t *q = find(s->bcl_start, s->bcl_end, V3D71_CFG_BITS_opcode);
+-            struct V3D71_CFG_BITS cfg;
++            const uint8_t *q = find(s->bcl_start, s->bcl_end, V3DX(CFG_BITS_opcode));
++            struct V3DX(CFG_BITS) cfg;
+             CHECK(q);
+-            V3D71_CFG_BITS_unpack(q, &cfg);
++            V3DX(CFG_BITS_unpack)(q, &cfg);
+             CHECK(!cfg.blend_enable); /* the hardware would blend halves */
+             struct rp_key key = {0};
+             struct rp_variant *v = rp_get_variant(p, &key, err, sizeof(err));
+@@ -263,10 +263,10 @@ static void faces(void) {
+         for (unsigned cull = 0; cull < 3; cull++)
+             for (unsigned lines = 0; lines < 2; lines++) {
+                 const struct mf_submit_cl *s = run(p, 81, 4, kNone, primitive, cull, lines);
+-                struct V3D71_CFG_BITS cfg;
+-                const uint8_t *q = find(s->bcl_start, s->bcl_end, V3D71_CFG_BITS_opcode);
++                struct V3DX(CFG_BITS) cfg;
++                const uint8_t *q = find(s->bcl_start, s->bcl_end, V3DX(CFG_BITS_opcode));
+                 CHECK(q);
+-                V3D71_CFG_BITS_unpack(q, &cfg);
++                V3DX(CFG_BITS_unpack)(q, &cfg);
+                 CHECK(cfg.enable_forward_facing_primitive == (primitive < 3 || cull != 1));
+                 CHECK(primitive < 3 || cfg.enable_reverse_facing_primitive == (cull != 2));
+                 CHECK(cfg.direct3d_wireframe_triangles_mode == lines);
+@@ -285,10 +285,10 @@ static void stores_only(void) {
+     CHECK(p);
+     for (unsigned primitive = 0; primitive < 5; primitive++) {
+         const struct mf_submit_cl *s = run(p, 81, 4, kNone, primitive, 0, false);
+-        struct V3D71_CFG_BITS cfg;
+-        const uint8_t *q = find(s->bcl_start, s->bcl_end, V3D71_CFG_BITS_opcode);
++        struct V3DX(CFG_BITS) cfg;
++        const uint8_t *q = find(s->bcl_start, s->bcl_end, V3DX(CFG_BITS_opcode));
+         CHECK(q);
+-        V3D71_CFG_BITS_unpack(q, &cfg);
++        V3DX(CFG_BITS_unpack)(q, &cfg);
+         CHECK(!cfg.enable_forward_facing_primitive && !cfg.enable_reverse_facing_primitive);
+     }
+     struct rp_key key = {0};
+@@ -392,16 +392,16 @@ static void stencil_output(void) {
+         const struct mf_submit_cl *s = &gpu.cl[gpu.cl_count - 1];
+         CHECK(!mf_validate_submit(&g_dev, s, gpu.bos, gpu.bo_count, NULL, stderr));
+         unsigned draws = 0, written = 0;
+-        struct V3D71_CFG_BITS cfg = {0};
+-        struct V3D71_STENCIL_CFG sc = {0};
+-        struct V3D71_COLOR_WRITE_MASKS cw = {0};
++        struct V3DX(CFG_BITS) cfg = {0};
++        struct V3DX(STENCIL_CFG) sc = {0};
++        struct V3DX(COLOR_WRITE_MASKS) cw = {0};
+         for (uint32_t at = s->bcl_start; at < s->bcl_end;) {
+             const uint8_t *q = memory(at);
+             CHECK(q);
+-            if (*q == V3D71_CFG_BITS_opcode) V3D71_CFG_BITS_unpack(q, &cfg);
+-            if (*q == V3D71_STENCIL_CFG_opcode) V3D71_STENCIL_CFG_unpack(q, &sc);
+-            if (*q == V3D71_COLOR_WRITE_MASKS_opcode) V3D71_COLOR_WRITE_MASKS_unpack(q, &cw);
+-            if (*q == V3D71_VERTEX_ARRAY_PRIMS_opcode) {
++            if (*q == V3DX(CFG_BITS_opcode)) V3DX(CFG_BITS_unpack)(q, &cfg);
++            if (*q == V3DX(STENCIL_CFG_opcode)) V3DX(STENCIL_CFG_unpack)(q, &sc);
++            if (*q == V3DX(COLOR_WRITE_MASKS_opcode)) V3DX(COLOR_WRITE_MASKS_unpack)(q, &cw);
++            if (*q == V3DX(VERTEX_ARRAY_PRIMS_opcode)) {
+                 CHECK(cfg.stencil_enable && cfg.z_updates_enable == !draws);
+                 if (!draws)
+                     CHECK(sc.stencil_ref_value == 0 && sc.stencil_write_mask == mask);
+diff --git a/tests/graphics/test_unordered.c b/tests/graphics/test_unordered.c
+index 96f607e..56741be 100644
+--- a/tests/graphics/test_unordered.c
++++ b/tests/graphics/test_unordered.c
+@@ -8,7 +8,7 @@
+ static bool check_predicate(LLVMRealPredicate predicate, unsigned bits, float value)
+ {
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+-      &malum_v3d71_options, "unordered comparison");
++      &malum_v3d_options, "unordered comparison");
+    nir_def *zero = nir_imm_int(&b, 0);
+    nir_def *x = nir_load_ssbo(&b, 1, 32, zero, zero, .align_mul = 4);
+    nir_def *a = bits == 16 ? nir_f2f16(&b, x) : x;
+diff --git a/tests/graphics/test_v3d71_cl.c b/tests/graphics/test_v3d71_cl.c
+index 01828e8..ed9d7ca 100644
+--- a/tests/graphics/test_v3d71_cl.c
++++ b/tests/graphics/test_v3d71_cl.c
+@@ -249,9 +249,18 @@ main(int argc, char **argv)
+    struct mf_submit_tfu tfu;
+    CHECK(mf_tfu_raster_to_uif(&dev, &tex_lin, &tex_uif, &tfu), "TFU encode");
+    CHECK(tfu.ios == ((TH << 16) | TW), "TFU ios");
++#if V3D_VERSION >= 71
+    CHECK(((tfu.icfg >> 23) & 0xf) == 0 && ((tfu.icfg >> 16) & 0x7f) == 4, "TFU icfg raster->RGBA8");
+    CHECK(((tfu.v71_ioc >> 12) & 0xf) == 6 || ((tfu.v71_ioc >> 12) & 0xf) == 7, "TFU ioc UIF format");
+    CHECK((tfu.v71_ioc >> 16) == tex_uif.padded_height_ub, "TFU ioc padded height");
++#else
++   /* V3D 4.2: the type and the rows past the image's own in ICFG, the layout in the address */
++   const uint32_t rows = align(TH, 8) / 8; /* a UIF block has 8 rows of a 32-bit format */
++   CHECK(((tfu.icfg >> 18) & 0xf) == 0 && ((tfu.icfg >> 9) & 0x7f) == 4, "TFU icfg raster->RGBA8");
++   CHECK((tfu.icfg >> 22) == tex_uif.padded_height_ub - rows, "TFU icfg padding");
++   CHECK((tfu.ioa & 63) == 6 << 3 || (tfu.ioa & 63) == 7 << 3, "TFU ioa UIF format");
++   CHECK(tfu.v71_ioc == 0, "no ioc");
++#endif
+    CHECK(tfu.iis == TW, "TFU iis = stride in pixels");
+    CHECK(mf_offline_ops.submit_tfu(&backend, &tfu), "TFU submit");
+    printf("TFU: %ux%u raster -> %s (padded height %u UIF blocks): icfg=0x%08x iia=0x%08x "
