@@ -8,7 +8,7 @@ void puts_(const char *s) { fputs(s, stdout); }
 void qget(u64 n, void *b) {} void qput(u64 n, const void *b) {} u64 guest_va(u64 v, int w, int e, u32 *f) { return v; }
 void inject_abort(Frame *f, u32 a, u32 b, u64 c, u64 d, u64 e) {} int gic_sysreg(u32 k, int r, u64 *v) { return 0; }
 void mmu_tlbi(u32 a, u32 b, u32 c, u64 d) {} u64 mmu_at(u64 a, u32 b) { return 0; }
-u64 mmu_sysreg_read(u32 r) { return 0; } void mmu_sysreg_write(u32 r, u64 v) {}
+u64 mmu_sysreg_read(u32 r) { return 0; } void mmu_sysreg_write(u32 r, u64 v) {} void tramp_patch(u64 pc, u32 w) {}
 int main(void) {
     static u32 a[1024], b[1024]; int bad = 0; u64 x0 = 7; unsigned n = sizeof upatch / sizeof *upatch;
     for (unsigned i = 0; i < 1024; i++) a[i] = 0xd503201f ^ i;

@@ -15,7 +15,9 @@
 #define D_AF (1ULL << 10)
 #define D_NG (1ULL << 11)
 
-typedef struct { u64 ttbr, root; u32 tg16, used, priv; u64 stamp; } Space;
+#define NOT_YET (-1LL)      /* Space.slide: no shared cache found yet; NOT_OURS: another cache (DriverKit's) */
+#define NOT_OURS (-2LL)
+typedef struct { u64 ttbr, root; u32 tg16, used, priv, scans; u64 stamp; s64 slide; } Space;   /* slide: of the shared cache it maps (tramp.c) */
 static Space spaces[NSPACES], kspace, bspace;   /* bspace: the kernel tables a starting core uses before it joins the others */
 #define KERNEL(s) ((s) == &kspace || (s) == &bspace)
 static u64 g_ttbr1, stamp, pool_next = SHADOW_PA, free_list, tables_used;
@@ -75,7 +77,7 @@ static Space *get_space(u64 ttbr, int tg16, int priv) {
     if (victim->used) { drop_space(victim); tlbi_all(); }
     if (!victim->root) victim->root = raw_page();
     fill(victim->root, poison_entry(!priv, 0));
-    victim->ttbr = ttbr; victim->tg16 = tg16; victim->priv = priv; victim->used = 1; victim->stamp = ++stamp;
+    victim->ttbr = ttbr; victim->tg16 = tg16; victim->priv = priv; victim->used = 1; victim->slide = NOT_YET; victim->scans = 0; victim->stamp = ++stamp;
     DSB();
     return victim;
 }
@@ -119,9 +121,68 @@ static int stub_va(u64 va, Walk *w) {
     return 1;
 }
 
-static void lookup(Space *s, u64 va, Walk *w) {
+static void lookup_guest(Space *s, u64 va, Walk *w) {
     if (KERNEL(s) && stub_va(va, w)) return;
     walk(s == &kspace ? g_ttbr1 : s->ttbr, s->tg16, va, w);
+}
+/* ---- the trampoline pages of tramp.c ----
+ * They sit at fixed distances from the dyld shared cache, which a program may map at one of several slides: the same
+ * pages of code, so the same branches, in each. A shared region is told by the table XNU nests into every program that
+ * uses it, the one under the cache's header. */
+#define TRAMP_DESC (3 | D_AF | 3 << 8 | 3 << 6 | 1ULL << 53 | D_NG)   /* EL0 may read and run it */
+static struct { u64 table, slide; } regions[8]; static u32 nregions;
+static u64 level2(Space *s, u64 va) {                    /* the guest's level-2 descriptor of va, 0 if none */
+    u32 bits = s->tg16 ? 11 : 9, shift = s->tg16 ? 14 : 12; u64 t = s->ttbr & 0xfffffffffffeULL & ~((1ULL << shift) - 1);
+    for (u32 l = s->tg16 ? 1 : 0; l <= 2; l++) {
+        if (!guest_ram(t)) return 0;
+        u64 d = *(volatile u64 *)(t + ((va & VA47) >> (shift + bits * (3 - l)) & ((1ULL << bits) - 1)) * 8);
+        if ((d & 3) != 3) return 0;
+        if (l == 2) return d;
+        t = d & OA48 & ~((1ULL << shift) - 1);
+    }
+    return 0;
+}
+static u64 table_of(Space *s, u64 d) { return d & OA48 & ~((s->tg16 ? 0x4000ULL : 0x1000ULL) - 1); }
+/* The first page of the shared region that is mapped and starts like a cache: its address, 0 for none. */
+static u64 find_header(Space *s, u64 *pa) {
+    u64 slot = s->tg16 ? 0x2000000 : 0x200000, step = s->tg16 ? 0x4000 : 0x1000;
+    for (u64 a = TRAMP_REGION; a < TRAMP_REGION + 0x200000000ULL; a = (a & ~(slot - 1)) + slot) {
+        u64 d = level2(s, a); if (!d || !guest_ram(table_of(s, d))) continue;
+        volatile u64 *t = (volatile u64 *)table_of(s, d);
+        for (u64 i = (a & (slot - 1)) / step; i < slot / step; i++) {
+            u64 e = t[i], p = e & OA48 & ~(step - 1);
+            if ((e & 3) == 3 && guest_ram(p) && *(volatile u64 *)p == 0x2031765f646c7964ULL) { *pa = p; return (a & ~(slot - 1)) + i * step; }   /* "dyld_v1 " */
+        }
+    }
+    return 0;
+}
+static void forget_tramps(Space *s);
+/* Which slide of our cache space `s` maps; the lock is held. */
+static s64 space_slide(Space *s) {
+    if (KERNEL(s) || s->priv) return NOT_OURS;
+    if (s->slide != NOT_YET) return s->slide;
+    for (u32 i = 0; i < nregions; i++) {
+        u64 d = level2(s, TRAMP_REGION + regions[i].slide);
+        if (d && table_of(s, d) == regions[i].table) { s->slide = regions[i].slide; forget_tramps(s); return s->slide; }
+    }
+    if (s->scans++ % 64) return NOT_YET;                  /* the header may be paged out: look again later */
+    u64 pa, h = find_header(s, &pa); if (!h) return NOT_YET;
+    if (!tramp_cache_at(pa)) { s->slide = NOT_OURS; static int n; if (!n++) { LOG("[mon] another shared cache"); logkv("at", h); LOG("\n"); } return NOT_OURS; }
+    s->slide = h - TRAMP_REGION; forget_tramps(s);
+    if (nregions < 8) { regions[nregions].table = table_of(s, level2(s, h)); regions[nregions].slide = s->slide; nregions++; LOG("[mon] shared cache"); logkv("slide", s->slide); LOG("\n"); }
+    return s->slide;
+}
+static u64 tramp_at(Space *s, u64 va) {
+    if (KERNEL(s) || s->priv || s->slide < 0) return 0;
+    return tramp_pa((s64)(va & VA47 & ~(PAGE - 1)) - (s64)(TRAMP_REGION + s->slide));
+}
+/* For tramp.c: the slide of the cache the running program maps (negative: none of ours), the smallest slide seen. */
+s64 mmu_cache_slide(void) { lock(); Space *s = cpus[cpuid()].sp; s64 r = s ? space_slide(s) : NOT_OURS; unlock(); return r; }
+u64 mmu_min_slide(void) { u64 m = ~0ULL; for (u32 i = 0; i < nregions; i++) if (regions[i].slide < m) m = regions[i].slide; return m; }
+static void lookup(Space *s, u64 va, Walk *w) {
+    u64 t = tramp_at(s, va);
+    if (t) { w->fault = 0; w->tattr = 0; w->size = PAGE; w->pa = t; w->desc = t | TRAMP_DESC; w->level = 3; return; }
+    lookup_guest(s, va, w);
 }
 static Space *space_for(u64 va) { return va >> 55 & 1 ? (cpus[cpuid()].k ? cpus[cpuid()].k : &kspace) : cpus[cpuid()].sp; }
 
@@ -168,13 +229,15 @@ static void install(Space *s, u64 va, Walk *w) {
             /* Copy every valid neighbour in this 2 MiB: a TLB may load entries ahead of use. */
             u64 *t = (u64 *)((u64)shadow_slot(s, va, 3, 0) & ~0xfffULL), base = va & ~0x1fffffULL, hi = KERNEL(s) ? ~VA47 : 0; int code = 0;
             for (u64 o = 0; o < 0x200000;) {
-                Walk n; lookup(s, hi | base | o, &n);
+                Walk n; lookup_guest(s, hi | base | o, &n);
                 u64 step = s->tg16 ? 0x4000 : 0x1000;
-                if (!n.fault && n.size <= 0x4000)
-                    for (u64 k = 0; k < step; k += PAGE) {
-                        u64 v = (n.pa + ((o + k) & (n.size - 1))) | leaf_bits(&n) | 3;
-                        if (t[(o + k) >> 12] != v) { if (clean_code(v, PAGE)) code = 1; DSB(); t[(o + k) >> 12] = v; }
-                    }
+                for (u64 k = 0; k < step; k += PAGE) {
+                    u64 v, tp = tramp_at(s, base + o + k);
+                    if (tp) v = tp | TRAMP_DESC;
+                    else if (!n.fault && n.size <= 0x4000) v = (n.pa + ((o + k) & (n.size - 1))) | leaf_bits(&n) | 3;
+                    else continue;
+                    if (t[(o + k) >> 12] != v) { if (clean_code(v, PAGE)) code = 1; DSB(); t[(o + k) >> 12] = v; }
+                }
                 o += step;
             }
             if (code) drop_icache();
@@ -206,7 +269,9 @@ void inject_abort(Frame *f, u32 ec_low, u32 iss, u64 far, u64 pc, u64 spsr) {
 int mmu_abort(Frame *f, u64 esr, u64 va) {
     u32 ec = esr >> 26 & 63, iss = esr & 0x1ffffff; Walk w;
     lock();
-    Space *s = space_for(va); lookup(s, va, &w);
+    Space *s = space_for(va);
+    if (s->slide == NOT_YET && va >= TRAMP_REGION && va < TRAMP_REGION + 0x200000000ULL) space_slide(s);
+    lookup(s, va, &w);
     if (!w.fault) { install(s, va, &w); unlock(); tlbi_va_local(va); return 1; }
     unlock();
     static int n;
@@ -281,6 +346,18 @@ void mmu_tlbi(u32 op1, u32 crm, u32 op2, u64 a) {
     tlbi_dirty(); unlock();
 }
 
+/* A new trampoline page: no shadow entry may still show what the guest has there, at any slide. */
+void mmu_forget_tramp(s64 off) {
+    lock();
+    for (u32 i = 0; i < nregions; i++) clear_spaces((TRAMP_REGION + regions[i].slide + off) & ~0x3fffULL, 0x4000, 1, 0);
+    tlbi_dirty(); unlock();
+}
+static void forget_tramps(Space *s) {
+    s64 off;
+    for (u32 i = 0; tramp_page(i, &off); i++) clear_va(s, TRAMP_REGION + s->slide + off, PAGE);
+    tlbi_dirty();
+}
+u64 mmu_alloc_page(void) { lock(); u64 p = raw_page(); unlock(); return p; }   /* for good: never part of a table */
 void mmu_refetch(u64 pa) { pa &= ~0xfffULL; for (u64 a = pa; a < pa + PAGE; a += 64) __asm__ volatile("dc cvau, %0" ::"r"(a)); drop_icache(); }
 void mmu_forget(u64 va) { lock(); clear_spaces(va & ~0x3fffULL, 0x4000, 1, 0); tlbi_dirty(); unlock(); }
 

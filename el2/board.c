@@ -273,7 +273,7 @@ u32 board_clock(u32 tag, u32 clock, u32 value) {                            /* a
 void board_tick(Frame *f) {
     u64 hz = RD(cntfrq_el0), idle = RD(cntpct_el0) - quiet_since; static u32 said;
     if (idle > 25 * hz && !quiet_said) {
-        if (said++ < 20) { LOG("\n[mon] quiet for 25 s"); logkv("pc", f->elr); logkv("lr", f->x[30]); logkv("spsr", f->spsr); logkv("sp", RD(sp_el1)); logkv("tpidr", RD(tpidr_el1)); { extern u64 emul_count[4]; LOG("\n[mon] emulated"); logkv("user-atomics", emul_count[0]); logkv("user-crypto", emul_count[1]); logkv("kernel-atomics", emul_count[2]); logkv("kernel-crypto", emul_count[3]); } vdisk_debug(); LOG("\n"); }
+        if (said++ < 20) { LOG("\n[mon] quiet for 25 s"); logkv("pc", f->elr); logkv("lr", f->x[30]); logkv("spsr", f->spsr); logkv("sp", RD(sp_el1)); logkv("tpidr", RD(tpidr_el1)); { extern u64 emul_count[4]; LOG("\n[mon] emulated"); logkv("user-atomics", emul_count[0]); logkv("user-crypto", emul_count[1]); logkv("kernel-atomics", emul_count[2]); logkv("kernel-crypto", emul_count[3]); extern u64 tramp_stats[3]; logkv("trampolines", tramp_stats[0]); logkv("pages", tramp_stats[1]); logkv("no-room", tramp_stats[2]); } vdisk_debug(); LOG("\n"); }
         quiet_said = 1; return;
     }
     /* macOS prints and never goes quiet, or it just did: keep the file on the stick current. */
