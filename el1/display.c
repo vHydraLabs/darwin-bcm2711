@@ -45,6 +45,7 @@ typedef struct {
     u32 *base, *cursor;                                     /* the last frame without the cursor; the cursor's pixels */
     void *cur_surface; u32 cur_seed, cur_w, cur_h, cur_on; s32 cur_x, cur_y;
     struct { void *md; u8 *va; u32 used; } map[MAPS]; u32 clock; void *maps[MAPS];
+    u32 changed, ticks, frames0, changed_all;               /* for the log: what reached the screen */
 } State;
 /* Apple's variadic functions take their variable arguments on the stack only: fill the registers first. */
 static void say(const char *f, u64 a, u64 b, u64 c, u64 d, u64 e) {
@@ -131,6 +132,9 @@ u64 dsp_swap(void *d, void *surf) {
     u32 w = SURFACE_W(surf), h = SURFACE_H(surf), fmt = SURFACE_FORMAT(surf); u64 row = SURFACE_ROW(surf); u32 line[64];
     int plain = fmt == 'BGRA' || fmt == 'BGRX' || !fmt;
     if (s->frames++ < 3) say("dsp: swap %u: %ux%u, %u bytes per row, format %x\n", s->frames, w, h, row, fmt);
+    /* Frames 4, 8, 16 ... 1024 and then every 1024th: how many, how much of the screen changed, a pixel of the middle. */
+    if (s->frames >= 4 && (!(s->frames & (s->frames - 1)) || !(s->frames & 1023)))
+        say("dsp: %u frames, %u blocks of 16 pixels changed so far, middle pixel %x\n", s->frames, s->changed_all, ((const u32 *)(src + (h / 2) * row))[w / 2], 0, 0);
     take_screen(s);
     if (w > s->w) w = s->w;
     if (h > s->h) h = s->h;
@@ -146,7 +150,7 @@ u64 dsp_swap(void *d, void *surf) {
             if (n == 16) {
                 u64 a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3], a4 = p[4], a5 = p[5], a6 = p[6], a7 = p[7];
                 if (!((a0 ^ q[0]) | (a1 ^ q[1]) | (a2 ^ q[2]) | (a3 ^ q[3]) | (a4 ^ q[4]) | (a5 ^ q[5]) | (a6 ^ q[6]) | (a7 ^ q[7]))) continue;
-                q[0] = a0; q[1] = a1; q[2] = a2; q[3] = a3; q[4] = a4; q[5] = a5; q[6] = a6; q[7] = a7;
+                q[0] = a0; q[1] = a1; q[2] = a2; q[3] = a3; q[4] = a4; q[5] = a5; q[6] = a6; q[7] = a7; s->changed_all++;
                 if (t) { t[0] = a0; t[1] = a1; t[2] = a2; t[3] = a3; t[4] = a4; t[5] = a5; t[6] = a6; t[7] = a7; }
             } else for (u32 i = 0; i < n; i++) { u32 v = ((const u32 *)p)[i]; ((u32 *)q)[i] = v; if (t) ((volatile u32 *)t)[i] = v; }
         }
@@ -182,6 +186,7 @@ u64 dsp_cursor(void *d, void *surf, s32 x, s32 y) {
 /* Replaces the block of the 16 ms timer that swap_begin_gated() keeps armed: finish the frame shown by dsp_swap(), start the next. */
 void dsp_tick(void *block) {
     void *d = PTR(block, 32); State *s = state(d);
+    if (++s->ticks % 3750 == 0) { say("dsp: last minute: %u frames\n", s->frames - s->frames0, 0, 0, 0, 0); s->frames0 = s->frames; }
     if (s->busy) { s->busy = 0; CALL(void, VT(d, 407), void *)(d); }
     CALL(void, VT(d, 402), void *)(d);
 }

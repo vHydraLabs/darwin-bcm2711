@@ -155,8 +155,13 @@ void handle_sync(Frame *f) {
             if (!pa) mmu_forget(pc);
             int r = pa ? emulate(f, w, 1, pc, spsr) : 1;
             /* A valid instruction reported as undefined: the CPU fetched something older. Clean the page and run it again, once. */
-            static u64 again; static u32 stale;
-            if (!r && w && again != pc) { again = pc; if (stale++ < 20) { LOG("[mon] stale code?"); logkv("pc", pc); logkv("insn", w); LOG("\n"); } mmu_refetch(pa); r = 1; }
+            /* On the Pi this happens: the CPU still runs an older copy of the code (an old translation of the address, or
+             * old lines in the instruction cache). Drop both and run it again, a few times, before letting XNU kill it. */
+            static u64 again; static u32 stale, tries;
+            if (!r && w) {
+                if (again != pc) { again = pc; tries = 0; }
+                if (tries++ < 6) { if (stale++ < 20) { LOG("[mon] stale code?"); logkv("pc", pc); logkv("insn", w); LOG("\n"); } mmu_forget(pc); mmu_refetch(pa); r = 1; }
+            }
             if (r == 1) { f->elr = RD(elr_el1); f->spsr = RD(spsr_el1); }
             else if (!r) {                                       /* not ours: let XNU deliver SIGILL */
                 static int n; if (n++ < 60) { LOG("[mon] EL0 undefined"); logkv("insn", w); logkv("pc", pc); logkv("pa", pa); logkv("ttbr0", mmu_sysreg_read(R_TTBR0)); LOG("\n"); if (n < 4) { dump(f, "user registers"); user_stack(f->x[29], pc); } }
