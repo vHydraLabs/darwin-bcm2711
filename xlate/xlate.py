@@ -234,11 +234,26 @@ def main():
     code, entry = build_el1(a.outdir); stubs += bytes(-len(stubs) % 4096); lib = stub_va + len(stubs); stubs += code
     for fn, to, what in REPLACE:
         struct.pack_into("<I", kc, fn - KC_VA, branch(fn, lib + entry[to] if isinstance(to, str) else to))
+    stubs = add_gpu(kc, stub_va, stubs)
     (a.outdir / "kernel.img").write_bytes(kc); (a.outdir / "stubs.bin").write_bytes(stubs)
     (a.outdir / "hvctab.bin").write_bytes(struct.pack("<I", len(table)) + struct.pack(f"<{len(table)}I", *table))
     (a.outdir / "skipped.txt").write_text("".join(f"{k:#x} {v:#010x}\n" for k, v in skipped.items()))
     print(f"vectors {vb:#x} first={first:#010x}\n{cnt}\nstubs {len(stubs)} bytes at {stub_va:#x}, hvc table {len(table)}")
     print("hvc by top byte", {hex(k): v for k, v in sorted(census.items())})
+
+def add_gpu(kc, stub_va, stubs):
+    """gpu/kext: Malum's V3D driver, linked for a fixed place in the stub area (gpu/kext/build.sh), started from bsd_init.
+    GPU=0 leaves it out. el2/mmu.c maps its data writable."""
+    if not (PRE / "gpu.json").exists(): return stubs
+    g = json.loads((PRE / "gpu.json").read_text()); blob = (PRE / "gpu.bin").read_bytes(); at = g["va"] - stub_va
+    if at < len(stubs) or len(blob) != g["size"]: raise SystemExit(f"gpu.bin does not fit: stubs end at {len(stubs):#x}, it starts at {at:#x}")
+    if os.environ.get("GPU", "1") == "0":                  # the same size, so that prebuilt/monitor.img still fits
+        print("gpu: left out (GPU=0)"); return stubs + bytes(at - len(stubs) + len(blob))
+    o = g["hook"] - KC_VA
+    if struct.unpack_from("<I", kc, o)[0] != g["hook_was"]: raise SystemExit("bsd_init's call of IOFindBSDRoot is not where gpu.json says")
+    struct.pack_into("<I", kc, o, 0x94000000 | ((g["va"] + g["entry"] - g["hook"]) >> 2 & 0x3FFFFFF))
+    print(f"gpu: V3D driver at {g['va']:#x}, {len(blob):#x} bytes")
+    return stubs + bytes(at - len(stubs)) + blob
 
 def build_el1(out):
     """Compile el1/*.c into one position-independent blob; returns it with the offsets of its functions."""

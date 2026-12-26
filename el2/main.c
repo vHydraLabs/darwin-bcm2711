@@ -60,6 +60,14 @@ static void hypercall(Frame *f) {
     case 0x84000009:
         /* Stay here instead of looping, so that a panic can be read on the screen. */
         LOG("\n[mon] macOS asked to restart (see above for the reason).\n"); board_diagnose(); board_halt();
+    case 0x77770008:                                             /* the V3D driver: its interrupt, to core 0 and on or off */
+        if (f->x[1] == V3D_INTID) { gic_spi(f->x[1], f->x[2] & 1); r = 0; }
+        break;
+    case 0x77770009:                                             /* the V3D driver: its clock, from the firmware (get, max, on/off, set) */
+        if (f->x[2] == 5 && (f->x[1] == 0x30002 || f->x[1] == 0x30004 || f->x[1] == 0x30047 || f->x[1] == 0x38001 || f->x[1] == 0x38002)) {
+            io_lock(); r = board_clock(f->x[1], f->x[2], f->x[3]); io_unlock();
+        }
+        break;
     case 0xc1000000 ... 0xc1000006: case 0xc10000f0:            /* paravirtual PAC keys: nothing to hold; XNU needs x4 kept */
         r = 0; break;
     default: break;

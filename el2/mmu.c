@@ -130,6 +130,7 @@ static int stub_va(u64 va, Walk *w) {
     if (va < STUB_VA || va >= STUB_VA + STUB_SIZE) return 0;
     w->fault = 0; w->tattr = 0; w->size = 0x4000; w->pa = STUB_PA + ((va - STUB_VA) & ~0x3fffULL);
     w->desc = w->pa | 3 | D_AF | 3 << 8 | 1 << 7 | 1ULL << 54; w->level = 3;
+    if (va - STUB_VA >= GPU_RW_OFF) w->desc = (w->desc & ~(1ULL << 7)) | 1ULL << 53;   /* gpu/kext's data: writable, not code */
     return 1;
 }
 
@@ -504,12 +505,13 @@ void mmu_init_cpu(u32 c) {
     if (c == 0) {
         for (u64 i = 0; i < 512; i++) {
             u64 a = i << 21, io = 0xc0000000ULL + a, uart = 0xfe200000ULL + (i << 12);
-            int screen = fb_base && a + 0x200000 > fb_base && a < fb_base + fb_size, fb = screen || a == USB_PA;       /* uncached */
+            int screen = fb_base && a + 0x200000 > fb_base && a < fb_base + fb_size, gpu = a >= V3D_PT_PA && a < V3D_PT_PA + 0x600000;
+            int fb = screen || a == USB_PA || gpu;                                                                   /* uncached */
             /* Map only RAM that exists and is ours: the CPU may read ahead anywhere it finds a mapping. Code: the first 2 MiB. */
             el2_low[i] = fb ? a | 2 << 2 | 1ULL << 54 | 3 << 8 | D_AF | 1 : a < BUNDLE_END ? a | (i ? 1ULL << 54 : 0) | 3 << 8 | D_AF | 1 : 0;
             s2_uart[i] = uart == 0xfe201000 ? 0 : uart | S2_DEVICE | 2;
             /* The page-table walker reads the shadow tables through stage 2; the guest may not write them. */
-            s2_low[i] = a >= SHADOW_PA && a < MON_END ? a | (S2_NORMAL & ~(2ULL << 6)) : screen ? a | S2_UNCACHED : 0;
+            s2_low[i] = a >= SHADOW_PA && a < MON_END ? a | (S2_NORMAL & ~(2ULL << 6)) : screen || gpu ? a | S2_UNCACHED : 0;   /* gpu: the V3D driver's page table and scratch page */
             s2_io[i] = io < 0xfc000000 ? 0 : io == VGIC_PA || io == 0xff800000 ? 0 : io | S2_DEVICE;
             el2_io[i] = io < 0xfc000000 ? 0 : io | 1 << 2 | 1ULL << 54 | 3 << 8 | D_AF | 1;
         }

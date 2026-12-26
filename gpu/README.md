@@ -4,7 +4,7 @@ A port of [ProjectMalum](https://github.com/Cam396/ProjectMalum)'s graphics stac
 and macOS 27, to the Pi 4's V3D 4.2 and macOS 15.6.1: its kernel driver, its shader compiler and renderer (on Mesa's V3D
 backend), and its Metal plug-in.
 
-**Nothing here has run on a real V3D yet, and macOS does not use it yet.** QEMU's `raspi4b` has no V3D. What is tested is
+**Nothing here has run on a real V3D yet.** macOS starts the driver and has the plug-in installed (see "In macOS"); QEMU's `raspi4b` has no V3D. What is tested is
 tested on Linux, against Mesa's own encoders, decoders and validator and against a model of the GPU written for this
 (`model/`), which knows the registers, MMU, command lists, TFU and faults but runs no shaders.
 
@@ -15,7 +15,7 @@ tested on Linux, against Mesa's own encoders, decoders and validator and against
 | Shader compiler, renderer, compositor for 4.2 | Malum's 45 offline tests pass for 4.2, and still for 7.1; 29 fixed programs pass Mesa's validator |
 | Test for a real Pi 4 (`boot/gpu-test.img`) | Passes on the model as far as that goes; in QEMU it reports that there is no V3D and stops |
 | Metal plug-in | Builds, links and signs on Linux against 15.6.1's own libraries; never loaded |
-| In macOS | Not integrated: see the last section |
+| In macOS | Built in: monitor, device tree, kernel driver, plug-in on the disk; untested on hardware |
 
 ## Testing a real Pi 4
 
@@ -86,14 +86,25 @@ gpu/metal/build.sh WORK 42
   objects. Most were probably missing for macOS 27 as well; without a run nobody knows which are called.
 * **Private selectors and structures** the plug-in answers were found on macOS 27. Any may differ in 15.6.1; only running it shows that.
 
+## In macOS
+
+Everything below is built in, but none of it has met a real V3D yet: QEMU has none.
+
+* **Monitor** (`el2/`): `0x1a000000` to `0x1a600000` (page table and scratch page) is mapped for macOS, uncached; the call
+  `0x77770008` routes SPI 74 to core 0 and turns it on or off; the call `0x77770009` gets and sets the V3D clock through the firmware.
+* **Device tree** (`pack.py`): `/arm-io/v3d` with the hub and core registers and interrupt 106.
+* **Kernel driver** (`kext/build.sh`, `kext/pi4_glue.cpp`): Malum's `malum_v3d_service.cpp`, `v3d71_hw.cpp` and `osmetaclass_lock.cpp`
+  for V3D 4.2, linked at 15.6.1's addresses into `prebuilt/gpu.bin`. `xlate/xlate.py` puts it in the stub area (code at `+0x180000`, read-only;
+  data at `+0x200000`, writable) and turns bsd_init's call of `IOFindBSDRoot` into a call of the driver first. Malum's display driver is
+  not there: its 16 functions answer "not available", so the plug-in draws into ordinary IOSurfaces and `el1/display.c` shows them.
+  `GPU=0` when building leaves the driver out. In QEMU it logs `[malum:gpu] power-on timeout` and `[gpu] V3D not found` and macOS goes on.
+* **Metal plug-in**: `prebuilt/metal.tar.xz` (from `metal/build.sh`, 3.4 MB packed). `build.sh --completo` unpacks it, adds both slices'
+  hashes to the trust cache and `tools/disk.py` installs it in `/System/Library/Extensions`.
+
 ## What is left
 
-1. Run `boot/gpu-test.img` on a Pi 4. The rest is worth little until it passes.
-2. In the monitor: map `0x1a000000` to `0x1a401000` (page table and scratch page) for macOS, uncached as the screen is, and pass on SPI 74 through
-   the call `0x77770008`; without it the driver polls.
-3. A device tree node `/arm-io/v3d` with one interrupt.
-4. Link the driver into the translated kernel at 15.6.1's addresses (`kext/kpi.py`) and start it after IOGPUFamily. It also calls Malum's display
-   driver (`malum::display`, 16 functions: scan-out and direct presentation) and mailbox (`malum::mbox`, 4: clocks); both need Pi 4 versions or stubs.
-5. Install the bundle in `/System/Library/Extensions`, with both hashes in the trust cache, and work through what Metal, QuartzCore and WindowServer say.
+1. Run `boot/gpu-test.img` on a Pi 4, then macOS: `LOG.TXT` says `[gpu] V3D online, MalumV3DAccelerator published`, or why not.
+2. Work through what Metal, QuartzCore and WindowServer say. 17 device methods are missing (see above); SkyLight chooses Metal only if the
+   device is there within its first second.
 
 ProjectMalum is under the MIT licence (`../LICENSE.malum`), as is Mesa. No Apple code or data is included.

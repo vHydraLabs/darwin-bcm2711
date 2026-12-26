@@ -311,6 +311,11 @@ def build(d, img, size, boot_uuid=SYSTEM_UUID):
             macos_account.write_private(kc, macos_account.kcpassword(ACCOUNT[1]))
             macos_account.install(D, S, rec, kc)
         run(sys.executable, HERE / "light.py", D)
+        metal = d / "metal/MalumV3DMetal.bundle"                 # gpu/: Metal on the Pi's GPU (build.sh unpacks it; its hashes are trusted)
+        if metal.is_dir():
+            say("Instalando el plug-in de Metal para la GPU de la Pi...")
+            run("ditto", metal, S / "System/Library/Extensions/MalumV3DMetal.bundle")
+            run("chown", "-R", "0:0", S / "System/Library/Extensions/MalumV3DMetal.bundle")
 
         say("Copiando el cryptex del sistema (librerías y caché dyld; unos minutos)...")
         cx, ents = attach(d / "cryptex.img", "-readonly", "-mountroot", root)

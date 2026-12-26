@@ -24,7 +24,7 @@ void vdisk_tick(void);
 /* usb.c and vinput.c: USB keyboards and mice, as macOS's virtio ones */
 void usb_poll(void); void usb_leds(u8 leds); void usb_hid_debug(void);
 void vinput_keyboard(u8 *prev, const u8 *report, u32 n); void vinput_mouse(const u8 *report, u32 n);
-void board_status(void); void board_diagnose(void); void board_watch(u8 c); void board_halt(void) __attribute__((noreturn)); void board_tick(Frame *f);
+void board_status(void); void board_diagnose(void); void board_watch(u8 c); void board_halt(void) __attribute__((noreturn)); void board_tick(Frame *f); u32 board_clock(u32 tag, u32 clock, u32 value);
 u64 inflate(const u8 *in, u64 inlen, u8 *out, u64 cap);
 /* mmu.c */
 void mmu_init_cpu(u32 cpu); u64 mmu_sysreg_read(u32 reg); void mmu_sysreg_write(u32 reg, u64 v);
@@ -36,7 +36,10 @@ u64 guest_va(u64 va, int write, int el0, u32 *fsc); u64 mmu_at(u64 va, u32 op2);
 void mmu_forget(u64 va); void mmu_refetch(u64 pa); u64 mmu_alloc_page(void);
 void inject_abort(Frame *f, u32 ec_low, u32 iss, u64 far, u64 pc, u64 spsr);
 /* gic.c */
-void gic_init_cpu(u32 cpu); void gic_irq(Frame *f); int gic_sysreg(u32 key, int read, u64 *v); int gic_mmio(u64 ipa, int write, u64 *v); void gic_msi(u32 id); void gic_debug(void);
+void gic_init_cpu(u32 cpu); void gic_irq(Frame *f); int gic_sysreg(u32 key, int read, u64 *v); int gic_mmio(u64 ipa, int write, u64 *v); void gic_msi(u32 id); void gic_debug(void); void gic_spi(u32 id, int on);
+#define V3D_PT_PA 0x1a000000ULL   /* gpu/: the V3D driver's page table (4 MiB) and scratch page, uncached for macOS */
+#define GPU_RW_OFF 0x200000ULL   /* gpu/kext/build.sh: where the V3D driver's data starts in the stub area */
+#define V3D_INTID 106u            /* the V3D's interrupt: SPI 74 */
 /* emul.c */
 int emulate(Frame *f, u32 w, int el0, u64 pc, u64 spsr); /* 1 done, 0 unknown, 2 abort already injected */
 extern u64 emul_count[4];

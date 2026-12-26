@@ -20,6 +20,11 @@ typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32; 
 #define createDisplayAttributes CALL(void, 0xfffffe0008cd0860, void *)
 #define newDisplay() CALL(void *, 0xfffffe0008cceb58, void *)((void *)0xfffffe000a88fd60)
 #define initDisplay CALL(u32, 0xfffffe0008ccf064, void *, void *, u32)
+#define IOLockAlloc CALL(void *, 0xfffffe00084e9568, void)
+#define IOLockLock CALL(void, 0xfffffe0007dea76c, void *)
+#define IOLockUnlock CALL(void, 0xfffffe0007debd80, void *)
+#define thread_call_allocate_with_priority CALL(void *, 0xfffffe0007e37150, void (*)(void *, void *), void *, u32)
+#define thread_call_enter CALL(u32, 0xfffffe0007e3781c, void *)
 /* virtual functions */
 #define release(o) CALL(void, VT(o, 5), void *)(o)
 #define setString(o, k, v) CALL(int, VT(o, 82), void *, const char *, const char *)(o, k, v)
@@ -47,6 +52,9 @@ typedef struct {
     struct { void *md; u8 *va; u32 used; } map[MAPS]; u32 clock; void *maps[MAPS];
     u32 changed, ticks, frames0, changed_all;               /* for the log: what reached the screen */
     u32 real, real0; u64 swap_t, swap_max;                  /* frames that changed a pixel; time spent copying them */
+    /* The copy of a frame runs in a thread call, not in WindowServer's call: WindowServer draws the next frame meanwhile.
+     * lock: held while the copy or the cursor touch the screen; copying: a copy is queued or running. */
+    void *lock, *call; u32 copying; const u8 *p_src; u32 p_w, p_h, p_fmt; u64 p_row;
 } State;
 /* Apple's variadic functions take their variable arguments on the stack only: fill the registers first. */
 static void say(const char *f, u64 a, u64 b, u64 c, u64 d, u64 e) {
@@ -126,18 +134,11 @@ static void take_screen(State *s) {
     for (u32 y = 0; y < s->h; y++) for (u32 x = 0; x < s->w; x++) ((volatile u32 *)(s->fb + (u64)y * s->pitch))[x] = s->base[(u64)y * s->w + x] = 0xff000000;
 }
 
-/* Replaces program_hardware_swap_gated(IOSurface *): copy what changed since the last frame. 1: dsp_tick() completes the swap. */
-u64 dsp_swap(void *d, void *surf) {
-    State *s = state(d); const u8 *src = surf ? surface_pixels(s, surf) : 0;
-    if (!src) return 0;
+/* The copy itself: what changed since the last frame goes to the screen, the cursor on top. Runs with s->lock held. */
+static void copy_frame(State *s) {
+    const u8 *src = s->p_src; u32 w = s->p_w, h = s->p_h, fmt = s->p_fmt; u64 row = s->p_row; u32 line[64];
     u64 t0; __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(t0)); u32 before = s->changed_all;
-    u32 w = SURFACE_W(surf), h = SURFACE_H(surf), fmt = SURFACE_FORMAT(surf); u64 row = SURFACE_ROW(surf); u32 line[64];
     int plain = fmt == 'BGRA' || fmt == 'BGRX' || !fmt;
-    if (s->frames++ < 3) say("dsp: swap %u: %ux%u, %u bytes per row, format %x\n", s->frames, w, h, row, fmt);
-    /* Frames 4, 8, 16 ... 1024 and then every 1024th: how many, how much of the screen changed, a pixel of the middle. */
-    if (s->frames >= 4 && (!(s->frames & (s->frames - 1)) || !(s->frames & 1023)))
-        say("dsp: %u frames, %u blocks of 16 pixels changed so far, middle pixel %x\n", s->frames, s->changed_all, ((const u32 *)(src + (h / 2) * row))[w / 2], 0, 0);
-    take_screen(s);
     if (w > s->w) w = s->w;
     if (h > s->h) h = s->h;
     s32 cx0 = s->cur_x & ~15, cx1 = s->cur_x + (s32)s->cur_w, cy0 = s->cur_y, cy1 = s->cur_y + (s32)s->cur_h;
@@ -147,7 +148,7 @@ u64 dsp_swap(void *d, void *surf) {
         int cur = s->cur_on && (s32)y >= cy0 && (s32)y < cy1;
         for (u32 x = 0; x < w; x += 16) {
             u32 n = w - x < 16 ? w - x : 16; const u64 *p = (const u64 *)(in + x * 4); u64 *q = (u64 *)(b + x);
-            if (!plain) { if (!convert(line, in + x * (fmt == 'RGhA' ? 8 : 4), n, fmt)) return 0; p = (const u64 *)line; }
+            if (!plain) { if (!convert(line, in + x * (fmt == 'RGhA' ? 8 : 4), n, fmt)) return; p = (const u64 *)line; }
             volatile u64 *t = cur && (s32)x >= cx0 && (s32)x < cx1 ? 0 : (volatile u64 *)(o + x * 4);     /* under the cursor: later */
             if (n == 16) {
                 u64 a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3], a4 = p[4], a5 = p[5], a6 = p[6], a7 = p[7];
@@ -161,12 +162,35 @@ u64 dsp_swap(void *d, void *surf) {
     __asm__ volatile("dsb st");
     u64 t1; __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(t1)); t1 -= t0; s->swap_t += t1; if (t1 > s->swap_max) s->swap_max = t1;
     if (s->changed_all != before) s->real++;
+}
+static void copy_call(void *arg, void *unused) {
+    State *s = arg; (void)unused;
+    IOLockLock(s->lock); copy_frame(s); __atomic_store_n(&s->copying, 0, __ATOMIC_RELEASE); IOLockUnlock(s->lock);
+}
+
+/* Replaces program_hardware_swap_gated(IOSurface *): queue the copy of this frame. 1: dsp_tick() completes the swap once
+ * the copy is done. Apple's queue keeps the surface until then. */
+u64 dsp_swap(void *d, void *surf) {
+    State *s = state(d); const u8 *src = surf ? surface_pixels(s, surf) : 0;
+    if (!src) return 0;
+    u32 w = SURFACE_W(surf), h = SURFACE_H(surf), fmt = SURFACE_FORMAT(surf); u64 row = SURFACE_ROW(surf);
+    if (!(fmt == 'BGRA' || fmt == 'BGRX' || !fmt || fmt == 'RGhA' || fmt == 'l10r' || fmt == 'w30r' || fmt == 'R10k')) return 0;
+    if (s->frames++ < 3) say("dsp: swap %u: %ux%u, %u bytes per row, format %x\n", s->frames, w, h, row, fmt);
+    /* Frames 4, 8, 16 ... 1024 and then every 1024th: how many, how much of the screen changed, a pixel of the middle. */
+    if (s->frames >= 4 && (!(s->frames & (s->frames - 1)) || !(s->frames & 1023)))
+        say("dsp: %u frames, %u blocks of 16 pixels changed so far, middle pixel %x\n", s->frames, s->changed_all, ((const u32 *)(src + (h / 2) * row))[w / 2], 0, 0);
+    IOLockLock(s->lock);                                     /* waits for a copy still running (none should be) */
+    take_screen(s);
+    s->p_src = src; s->p_w = w; s->p_h = h; s->p_fmt = fmt; s->p_row = row;
+    if (s->call) { s->copying = 1; IOLockUnlock(s->lock); if (thread_call_enter(s->call)) { /* already queued */ } }
+    else { copy_frame(s); IOLockUnlock(s->lock); }
     return s->busy = 1;
 }
 
 /* Replaces program_hardware_cursor_gated(IOSurface *, int x, int y): the cursor is a plane of its own. 0: nothing left to do. */
 u64 dsp_cursor(void *d, void *surf, s32 x, s32 y) {
-    State *s = state(d); s32 ox = s->cur_x, oy = s->cur_y, ow = s->cur_on ? s->cur_w : 0, oh = s->cur_h; int fresh = 0;
+    State *s = state(d); IOLockLock(s->lock);                /* the copy of a frame may be drawing the cursor right now */
+    s32 ox = s->cur_x, oy = s->cur_y, ow = s->cur_on ? s->cur_w : 0, oh = s->cur_h; int fresh = 0;
     const u8 *src = 0; u32 seed = 0;
     if (surf) {
         seed = lockSeed(surf);
@@ -181,9 +205,11 @@ u64 dsp_cursor(void *d, void *surf, s32 x, s32 y) {
         }
     }
     u32 was = s->cur_on; s->cur_on = surf != 0; s->cur_x = x; s->cur_y = y;
-    if (!s->on || (!fresh && was == s->cur_on && ox == x && oy == y)) return 0;
-    if (ow) compose(s, ox, oy, ox + ow, oy + oh);
-    compose_cursor(s); __asm__ volatile("dsb st");
+    if (s->on && (fresh || was != s->cur_on || ox != x || oy != y)) {
+        if (ow) compose(s, ox, oy, ox + ow, oy + oh);
+        compose_cursor(s); __asm__ volatile("dsb st");
+    }
+    IOLockUnlock(s->lock);
     return 0;
 }
 
@@ -196,7 +222,7 @@ void dsp_tick(void *block) {
         say("dsp: last minute: %u frames, %u changed, copy %u us average %u us longest\n", n, s->real - s->real0, n ? (u32)(s->swap_t / n / 54) : 0, (u32)(s->swap_max / 54), 0);
         s->frames0 = s->frames; s->real0 = s->real; s->swap_t = s->swap_max = 0;
     }
-    if (s->busy) { s->busy = 0; CALL(void, VT(d, 407), void *)(d); }
+    if (s->busy && !__atomic_load_n(&s->copying, __ATOMIC_ACQUIRE)) { s->busy = 0; CALL(void, VT(d, 407), void *)(d); }
     CALL(void, VT(d, 402), void *)(d);
 }
 
@@ -297,6 +323,8 @@ u64 dsp_gpu_start(void *gpu, void *provider) {
     void *md = withPhysicalAddress(fb - at, (at + pitch * h + 0x3fff) & ~0x3fffUL, 3), *m = md ? mapMemory(md, 0x400) : 0;       /* write-combining */
     if (!m || !s->base || !s->cursor) { say("dsp: no memory for the framebuffer\n", 0, 0, 0, 0, 0); return 0; }
     s->fb = mapAddress(m) + at;
+    s->lock = IOLockAlloc(); if (!s->lock) return 0;
+    s->call = thread_call_allocate_with_priority(copy_call, s, 0);        /* THREAD_CALL_PRIORITY_HIGH; none: copy in place */
     s->chan = s->chan_vt; s->chan_vt[47] = chan_name;
     FLD(gpu, 208, void *) = s->task; FLD(gpu, G_REGS, void *) = s; FLD(gpu, 816, u32) = 1; FLD(gpu, 0x420, void *) = &s->chan;
     FLD(gpu, 608, u16) = 4096; FLD(gpu, 610, u16) = 4096;

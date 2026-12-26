@@ -9,6 +9,14 @@ set -e; cd "$(dirname "$0")"
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || { echo "Falta Python 3.9 o posterior. En un Mac: xcode-select --install"; exit 1; }
 PY=$(command -v python3)
 
+# gpu/: el plug-in de Metal para la GPU de la Pi (prebuilt/metal.tar.xz), y la lista de programas que macOS deja correr.
+metal() {
+    local D=downloads/sistema
+    rm -rf $D/metal; mkdir -p $D/metal; tar -xJf prebuilt/metal.tar.xz -C $D/metal
+    "$PY" tools/trust.py $D/merged.trustcache $D/system.trustcache $D/cryptex.trustcache $D/appos.trustcache downloads/ramdisk.trustcache \
+        $D/metal/MalumV3DMetal.bundle/Contents/MacOS/MalumV3DMetal >/dev/null
+}
+
 completo() {
     local modo=pendrive disco tam lugar libre D=downloads/sistema O=build/completo
     [ "$1" = --imagen ] && modo=imagen
@@ -37,7 +45,7 @@ EOF
 
     echo; echo "== 1/4: Descargando el sistema de los servidores de Apple (unos 15 GB; si se corta, volvé a correr el comando) =="
     "$PY" tools/disk.py fetch $D
-    "$PY" tools/trust.py $D/merged.trustcache $D/system.trustcache $D/cryptex.trustcache $D/appos.trustcache downloads/ramdisk.trustcache >/dev/null
+    metal
 
     echo; echo "== 2/4: Armando los archivos de arranque =="
     "$PY" pack.py --kc downloads/kernel_raw.img --dt downloads/dt.bin --trustcache $D/merged.trustcache --firmware downloads \
@@ -76,6 +84,7 @@ actualizar() {
     [ -f $D/merged.trustcache ] || { echo "Primero hace falta haber corrido una vez: bash build.sh --completo"; exit 1; }
     [ -d $V ] || { echo "Conectá el pendrive de la Pi a este Mac (si dice que no puede leer un disco, tocá «Ignorar») y volvé a correr el comando."; exit 1; }
     echo "Armando los archivos de arranque nuevos..."
+    metal
     "$PY" pack.py --kc downloads/kernel_raw.img --dt downloads/dt.bin --trustcache $D/merged.trustcache --firmware downloads \
         --disk "$("$PY" tools/disk.py uuid)" --cpus 4 --cmdline "debug=0x14e serial=3 -v -noprogress keepsyms=1" --out $O --sd $O/arranque.img >/dev/null
     cp $O/monitor.img $V/malum.img; cp $O/macos15.bin $V/macos15.bin; cp $O/config.txt $V/config.txt; sync

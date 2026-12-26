@@ -8,7 +8,7 @@ import argparse, os, shlex, shutil, struct, subprocess, sys, time, zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 HERE = Path(__file__).resolve().parent; sys.path.insert(0, str(HERE / "xlate"))
-from appledt import DeviceTree
+from appledt import DeviceTree, Property
 import fat32
 from nvram import NVRAMBootSpec, empty_bank
 
@@ -89,6 +89,14 @@ def device_tree(raw, a, mem_size, freq, rd, tc):
     # A virtual Mac's host fills in /vram; left empty, IOSurfaceRoot waits for its "vram" region without end and WindowServer's first
     # surface never comes back. Without the node, surfaces come from ordinary memory.
     drop("/device-tree/vram")
+    # The Pi 4's GPU, V3D 4.2, for gpu/'s driver: hub and core registers, one interrupt (SPI 74, level) for both.
+    gic = dt.get(io + "/gic", "AAPL,phandle"); v3d = io + "/v3d"
+    if len(gic) == 4 and any(gic) and v3d not in dt.nodes:
+        dt.nodes[v3d] = {"name": Property("name", b"v3d\0"), "compatible": Property("compatible", b"malum,pi4-v3d\0"),
+                         "reg": Property("reg", q(0xFEC00000 - IO_BASE, 0x4000, 0xFEC04000 - IO_BASE, 0x4000)),
+                         "interrupt-parent": Property("interrupt-parent", gic),
+                         "interrupts": Property("interrupts", struct.pack("<II", 106, 1))}
+        dt.children.setdefault(io, []).append(v3d); dt.children[v3d] = []
     return dt.serialize()
 
 def write_bundle(files, out):
@@ -112,7 +120,7 @@ def write_bundle(files, out):
 
 def constant(pa, size, d):
     """The byte ranges of a part that neither XNU nor the monitor may modify: kernel text, stubs, device tree."""
-    if pa != KC_PA: return [(0, size)] if KC_PA < pa < KC_PA + 0x5000000 and size not in (0x1000,) and size < 0x1000000 else []
+    if pa != KC_PA: return [(0, min(size, 0x200000))] if KC_PA < pa < KC_PA + 0x5000000 and size not in (0x1000,) and size < 0x1000000 else []   # stubs: gpu/kext's data from 0x200000 on
     p = 32
     for _ in range(struct.unpack_from("<I", d, 16)[0]):
         c, s = struct.unpack_from("<II", d, p)

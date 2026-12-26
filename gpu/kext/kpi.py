@@ -22,7 +22,8 @@ listed = dict(g.REQUIRED_KPIS)
 lost = [u for u in sorted(used) if u in listed and listed[u] not in syms]
 if lost: raise SystemExit("this kernel lacks " + ", ".join(listed[u] for u in lost))
 out.mkdir(parents=True, exist_ok=True)
-(out / "vma2_kpi_addrs.ld").write_text("".join(f"PROVIDE({u} = {syms[n]:#018x});\n" for u, n in listed.items() if n in syms))
+(out / "vma2_kpi_addrs.ld").write_text("".join(f"PROVIDE({u} = {syms[n]:#018x});\n" for u, n in listed.items() if n in syms)
+                                       + f"PROVIDE(kpi_OSKext_sKextLock = {g.find_oskext_s_kext_lock(raw, syms):#018x});\n")
 # the original's own expressions for the slots, evaluated with this kernel's tables
 source = (kext / "gen_vma2_kpi.py").read_text(); main = source[source.index("    syms, addr2sym = load_symbols"):]
 space = {**vars(g), "raw": raw, "syms": syms, "addr2sym": names}

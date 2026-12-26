@@ -157,3 +157,15 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
   lsd podría ser una de ellas. En la Pi el disco ocupa el pendrive entero (256 GB): ahí no debería pasar. Falta
   confirmarlo con el LOG.TXT de la Pi (`[mon] boot seconds` del segundo arranque y si lsd sigue arriba en
   `[mon] busy processes`).
+
+## 26/12 (noche): la GPU de la Pi conectada a macOS, y cuadros copiados aparte
+
+- **Driver de la GPU (V3D) dentro de macOS.** El driver de ProjectMalum, adaptado a la GPU de la Pi 4, ahora arranca
+  con el kernel (detalles en `gpu/README.md`, sección "In macOS"). El monitor le da a macOS la memoria, la interrupción y el reloj de la GPU.
+  El plug-in de Metal se instala en el disco con `build.sh --completo`.
+  - En QEMU no hay GPU: el registro dice `[gpu] V3D not found: drawing stays on the CPU` y macOS sigue como antes.
+  - **En la Pi nunca se probó.** Lo que diga `LOG.TXT` en la línea `[gpu]` es lo primero a mirar. Si macOS se cuelga por esto,
+    armar con `GPU=0 bash build.sh --completo` lo deja afuera.
+- **Copia de cada cuadro en un hilo aparte** (`el1/display.c`): WindowServer ya no espera la copia para seguir dibujando.
+  En QEMU, en el mejor minuto con el escritorio: 155 cuadros (141 distintos), contra 95 como máximo antes; copia promedio 6,8 ms.
+  QEMU no sirve para medir los cuadros por segundo de la Pi.

@@ -20,6 +20,12 @@ static void update(u32 c) {
     WR(hcr_el2, h); ISB();
 }
 void gic_msi(u32 id) { if (id - VIRT < 32) { v_pend |= 1u << (id - VIRT); update(cpuid()); } }
+/* A device's interrupt for macOS: delivered to core 0, which passes it on through the emulated GIC. */
+void gic_spi(u32 id, int on) {
+    if (id < 32 || id >= 1020) return;
+    u64 t = GICD + 0x800 + (id & ~3u); u32 sh = (id & 3) * 8; MMIO(t) = (MMIO(t) & ~(0xffu << sh)) | 1u << sh;
+    MMIO(GICD + (on ? 0x100 : 0x180) + id / 32 * 4) = 1u << (id & 31);
+}
 void gic_init_cpu(u32 c) {
     if (c == 0) {
         MMIO(GICD) = 0;

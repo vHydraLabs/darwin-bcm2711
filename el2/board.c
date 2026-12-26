@@ -271,11 +271,11 @@ static void save(int final) {
 }
 #ifdef GPU_TEST                                                            /* for gpu/boot/el2.c */
 void board_save_log(void) { save(0); }
-u32 board_clock(u32 tag, u32 clock, u32 value) {                            /* a clock property: its answer, 0 without one */
+#endif
+u32 board_clock(u32 tag, u32 clock, u32 value) {                            /* a clock property: its answer, 0 without one (gpu/) */
     u32 r[] = {36, 0, tag, 12, 8, clock, value, 0, 0}; for (u32 i = 0; i < 9; i++) mb[i] = r[i];
     drop_lines((u64)mb, 64); int ok = mbox(); drop_lines((u64)mb, 64); return ok ? mb[6] : 0;
 }
-#endif
 /* Called about once a second whatever XNU does. When nothing has been printed for a while, say where the CPU is. */
 void board_tick(Frame *f) {
     u64 hz = RD(cntfrq_el0), idle = RD(cntpct_el0) - quiet_since; static u32 said;
