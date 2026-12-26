@@ -181,7 +181,7 @@ static void handle_sync2(Frame *f) {
             if (f->x[0] == 1) con_show(0);
             f->x[0] = fb_base; f->x[1] = (u64)fb_h << 32 | fb_w; f->x[2] = fb_pitch;
         } else if (imm >= 0x1000 && imm - 0x1000 < *(u32 *)HVCTAB_PA) {
-            u64 pc = f->elr - 4; u32 w = ((u32 *)HVCTAB_PA)[1 + imm - 0x1000];
+            u64 pc = f->elr - 4; u32 w = ((u32 *)HVCTAB_PA)[1 + imm - 0x1000]; { extern u32 khvc[4096]; khvc[(imm - 0x1000) & 4095]++; }
             int r = emulate(f, w, 0, pc, f->spsr);
             if (!r) { dump(f, "kernel instruction not emulated"); hex(w); LOG("\n"); board_halt(); }
         } else { dump(f, "bad HVC"); board_halt(); }

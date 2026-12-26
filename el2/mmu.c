@@ -37,7 +37,17 @@ static u64 poison_entry(int user, int level) { return level == 3 ? leaf_poison(u
 
 static void tlbi_all(void) { __asm__ volatile("dsb ish\ntlbi vmalle1is\ndsb ish\nisb"); }
 
+/* Shadow level-3 tables of the shared region, shared by every program: XNU nests the same guest tables into all of
+ * them, so a page of the dyld cache that one program faulted in is there for the next one too. A guest TLBI that
+ * clears an entry clears it for all of them, which is only more misses. Freed only by flush_everything(). */
+#define NSH 8192
+#define SHB 16384                                        /* hash of sh[] by guest table and slice */
+static struct { u64 gl3, tattr, table; u32 slice; } sh[NSH]; static u32 nsh; static u16 shhash[SHB];
+static u32 shkey(u64 g, u32 slice) { return (u32)((g >> 14 ^ slice * 0x9e37) * 0x9e3779b1u >> 18) & (SHB - 1); }
+static u64 shbits[SHADOW_SIZE / PAGE / 64];
+static int is_shared(u64 t) { u64 i = (t - SHADOW_PA) / PAGE; return t >= SHADOW_PA && t < SHADOW_PA + SHADOW_SIZE && shbits[i / 64] >> (i % 64) & 1; }
 static void free_tree(u64 t, int level, int user) {
+    if (is_shared(t)) return;
     if (level < 3)
         for (int i = 0; i < 512; i++) {
             u64 e = P(t)[i];
@@ -57,6 +67,8 @@ static void flush_everything(void) {
     drop_space(&kspace); drop_space(&bspace);
     for (int i = 0; i < NSPACES; i++) if (spaces[i].used) drop_space(&spaces[i]);
     tlbi_all();
+    for (u32 i = 0; i < nsh; i++) { u64 t = sh[i].table, k = (t - SHADOW_PA) / PAGE; shbits[k / 64] &= ~(1ULL << (k % 64)); P(t)[0] = free_list; free_list = t; tables_used--; }
+    nsh = 0; for (u32 i = 0; i < SHB; i++) shhash[i] = 0;
 }
 static u64 new_table(int user, int level) {
     u64 t = raw_page();
@@ -234,6 +246,44 @@ static int clean_page(u64 e) {
     return 1;
 }
 
+static u16 shidx[SHADOW_SIZE / PAGE];                    /* shadow table -> 1 + its index in sh[] */
+static void share_l3(Space *s, u64 va) {
+    if (KERNEL(s) || s->priv || !s->tg16 || va < TRAMP_REGION || va >= TRAMP_REGION + 0x200000000ULL) return;
+    u64 tat; volatile u64 *g = l3_table(s->ttbr, va, &tat);
+    tat &= 15ULL << 59;
+    u64 *e2 = shadow_slot(s, va, 2, g != 0); if (!e2) return;
+    u32 slice = va >> 21 & 15;
+    if ((*e2 & 3) == 3 && is_shared(*e2 & OA48)) {
+        /* Still the guest table it was made from? XNU "unnests" a range a program writes to: from then on it has its
+         * own table there, and must not see, or write into, the one all the others share. */
+        u32 k = shidx[((*e2 & OA48) - SHADOW_PA) / PAGE] - 1;
+        if (g && sh[k].gl3 == (u64)g && sh[k].tattr == tat && sh[k].slice == slice) return;
+        *e2 = poison_entry(1, 2); tlbi_all();
+    }
+    if (!g || *e2 != poison_entry(1, 2)) return;
+    u32 h = shkey((u64)g, slice);
+    for (u32 p = 0; p < SHB && shhash[(h + p) & (SHB - 1)]; p++) { u32 i = shhash[(h + p) & (SHB - 1)] - 1; if (!(sh[i].gl3 == (u64)g && sh[i].slice == slice && sh[i].tattr == tat)) continue;
+        /* Made for another program: anything in it that the guest table no longer says goes (the guest may have freed
+         * that table and used the page again while no program we keep had it). */
+        u64 *t = P(sh[i].table), base = va & ~0x1fffffULL; Walk n; n.size = 0x4000; n.tattr = tat; n.level = 3; int any = 0;
+        for (u32 j = 0; j < 512; j++) {
+            if (t[j] == poison_entry(1, 3)) continue;
+            u64 o = (u64)j << 12, d = g[(base + o) >> 14 & 2047], v = 0, tp = tramp_at(s, base + o);
+            if (tp) v = tp | TRAMP_DESC;
+            else if ((d & 3) == 3 && d & D_AF) { n.desc = d; n.pa = d & OA48 & ~0x3fffULL; v = (n.pa + (o & 0x3fff)) | leaf_bits(&n) | 3; }
+            if (t[j] != v) { t[j] = poison_entry(1, 3); any = 1; }
+        }
+        if (any) tlbi_all();
+        DSB(); *e2 = sh[i].table | 3; return;
+    }
+    if (nsh == NSH) return;
+    u64 t = new_table(1, 3); if (!t) return;
+    { u32 p = h; while (shhash[p]) p = (p + 1) & (SHB - 1); shhash[p] = (u16)(nsh + 1); }
+    u64 k = (t - SHADOW_PA) / PAGE; shbits[k / 64] |= 1ULL << (k % 64); shidx[k] = (u16)(nsh + 1);
+    sh[nsh].gl3 = (u64)g; sh[nsh].tattr = tat; sh[nsh].table = t; sh[nsh].slice = slice; nsh++;
+    DSB(); *e2 = t | 3;
+}
+u64 shared_tables(void) { return nsh; }
 static void install(Space *s, u64 va, Walk *w) {
     va &= VA47;
     for (int again = 0; again < 2; again++) {
@@ -247,7 +297,7 @@ static void install(Space *s, u64 va, Walk *w) {
                 if ((old & 3) == 3 && old != poison_entry(!s->priv, 2)) { tlbi_all(); free_tree(old & OA48, 3, !s->priv); }
                 return;
             }
-        } else if (shadow_slot(s, va, 3, 1)) {
+        } else if ((share_l3(s, va & VA47), shadow_slot(s, va, 3, 1))) {
             /* Copy every valid neighbour in this 2 MiB: a TLB may load entries ahead of use. */
             u64 *t = (u64 *)((u64)shadow_slot(s, va, 3, 0) & ~0xfffULL), base = va & ~0x1fffffULL, hi = KERNEL(s) ? ~VA47 : 0; int code = 0;
             /* New code pages are only installed next to the page that faulted: each costs a cache clean of its own. */
@@ -299,14 +349,16 @@ void inject_abort(Frame *f, u32 ec_low, u32 iss, u64 far, u64 pc, u64 spsr) {
 }
 
 /* Stage-2 abort on a poisoned entry. */
+u64 fault_kind[6], tlbi_kind[3];                 /* prof.c: kernel/user x data/code, then not found / big install */
 int mmu_abort(Frame *f, u64 esr, u64 va) {
     u32 ec = esr >> 26 & 63, iss = esr & 0x1ffffff; Walk w;
+    fault_kind[(va >> 55 & 1 ? 0 : 2) + (ec == 0x20)]++;
     lock();
     Space *s = space_for(va);
     if (s->slide == NOT_YET && va >= TRAMP_REGION && va < TRAMP_REGION + 0x200000000ULL) space_slide(s);
     lookup(s, va, &w);
     if (!w.fault) { install(s, va, &w); unlock(); tlbi_va_local(va); return 1; }
-    unlock();
+    unlock(); fault_kind[4]++;
     static int n;
     if (f->spsr & 15 && n++ < 12) { LOG("[mon] EL1 fault"); logkv("va", va); logkv("pc", f->elr); logkv("esr", esr); logkv("fsc", w.fault); logkv("ttbr0", cpus[cpuid()].ttbr0); logkv("ttbr1", g_ttbr1); logkv("tcr", cpus[cpuid()].tcr); LOG("\n"); }
     inject_abort(f, ec & ~1u, (iss & (1 << 6 | 1 << 8)) | w.fault, va, f->elr, f->spsr);
@@ -366,6 +418,7 @@ static void clear_spaces(u64 va, u64 len, int any_asid, u32 asid) {
 void mmu_tlbi(u32 op1, u32 crm, u32 op2, u64 a) {
     (void)op1; u32 asid = a >> 48; int range = crm == 2 || crm == 5 || crm == 6;
     lock();
+    tlbi_kind[range ? 0 : op2 == 0 || op2 == 2 ? 1 : 2]++;                   /* ranges, whole address spaces, single pages */
     if (range) {
         u32 tg = a >> 46 & 3, sh = tg == 1 ? 12 : tg == 2 ? 14 : 16;
         u64 len = ((a >> 39 & 31) + 1) << (5 * (a >> 44 & 3) + 1) << sh, va = (u64)((s64)(a << 27) >> 27) << sh;

@@ -3,6 +3,7 @@
 #include "mon.h"
 enum { P_HVC, P_UNDEF, P_KEMUL, P_DSP, P_ICC, P_TLBI, P_SYSREG, P_SHADOW, P_DISK, P_MMIO, P_IRQ, P_N };
 static const char *const pname[P_N] = {"hvc", "user-emul", "kernel-emul", "display", "gic-regs", "tlbi", "sysregs", "page-faults", "disk", "mmio", "irq"};
+u32 khvc[4096];                                                             /* main.c: kernel instructions emulated, by table index */
 static u64 ptime[4][P_N], pcount[4][P_N], samp[4][3];
 #define HOT 64
 static struct { u64 pc, n; } hot[2][HOT];
@@ -30,6 +31,18 @@ void prof_report(u64 ticks) {
     LOG("\n[mon] time"); tenths("user", pct(s[0], tot)); tenths("kernel", pct(s[1], tot)); tenths("idle", pct(s[2], tot)); tenths("monitor", pct(mon, all));
     LOG("\n[mon] monitor");
     for (u32 i = 0; i < P_N; i++) if (n[i]) { tenths(pname[i], pct(t[i], all)); LOG("/"); logdec(n[i] * RD(cntfrq_el0) / (ticks ? ticks : 1)); LOG("ps"); }
+    extern u64 fault_kind[6], tlbi_kind[3];
+    LOG("\n[mon] faults kernel-data="); logdec(fault_kind[0]); LOG(" kernel-code="); logdec(fault_kind[1]); LOG(" user-data="); logdec(fault_kind[2]);
+    LOG(" user-code="); logdec(fault_kind[3]); LOG(" to-macos="); logdec(fault_kind[4]);
+    { extern u64 shared_tables(void); LOG(" shared-tables="); logdec(shared_tables()); } LOG(" tlbi-range="); logdec(tlbi_kind[0]); LOG(" tlbi-all="); logdec(tlbi_kind[1]); LOG(" tlbi-page="); logdec(tlbi_kind[2]);
+    for (u32 i = 0; i < 6; i++) fault_kind[i] = 0; for (u32 i = 0; i < 3; i++) tlbi_kind[i] = 0;
+    LOG("\n[mon] kernel-emul");
+    for (int r = 0; r < 6; r++) {
+        u32 b = 0; for (u32 i = 1; i < 4096; i++) if (khvc[i] > khvc[b]) b = i;
+        if (!khvc[b]) break;
+        logkv("insn", ((u32 *)HVCTAB_PA)[1 + b]); LOG("*"); logdec(khvc[b]); khvc[b] = 0;
+    }
+    for (u32 i = 0; i < 4096; i++) khvc[i] = 0;
     for (int k = 0; k < 2; k++) {
         LOG(k ? "\n[mon] busy user pages" : "\n[mon] busy kernel code");
         for (int r = 0; r < 10; r++) {

@@ -88,3 +88,10 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
 - Disco: los pedazos seguidos de un mismo pedido van al pendrive en un solo comando USB (hasta 64 KiB).
 - LDRAA se cambia por LDR la primera vez que para, y AES-ECB y la preparación de claves AES-256 de corecrypto se hacen
   enteras en el monitor (una parada por llamada en lugar de 28 por bloque).
+- Las tablas en sombra de la región compartida (la caché de bibliotecas de dyld) son ahora las mismas para todos los
+  programas: XNU les pone a todos las mismas tablas, así que una página que un programa ya hizo entrar está para el
+  siguiente. Antes de volver a usar una de esas tablas se compara con la tabla de macOS, y si macOS le dio a un
+  programa su propia tabla ahí ("unnest"), ese programa deja de usar la compartida. En QEMU los fallos de código de
+  programas bajaron de unos 590.000 a 95.000 cada 2 minutos.
+- El informe de cada 2 minutos cuenta también los fallos por tipo, los TLBI por tipo y las instrucciones de kernel
+  que más se emulan (lo primero: leer SCTLR_EL1, unas 6.000 veces por segundo).
