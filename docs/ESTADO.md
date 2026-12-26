@@ -103,7 +103,8 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
 - SHA1, AES-CTR y AES-CBC (cifrar) de corecrypto se hacen enteros en el monitor, una parada por llamada (o por cada
   1024 bloques). Las paradas por criptografía bajaron unas 22 veces.
 - La pantalla de macOS es ahora de 1280x720 también en la Pi, y la placa de video la agranda al monitor: macOS dibuja
-  cada cuadro con el procesador, y así son 2,25 veces menos píxeles que en 1920x1080.
+  cada cuadro con el procesador, y así son 2,25 veces menos píxeles que en 1920x1080. (Después: 1152x648, ver 26/12
+  noche, segunda parte.)
 
 ## 27/12: más memoria para macOS
 
@@ -169,3 +170,16 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
 - **Copia de cada cuadro en un hilo aparte** (`el1/display.c`): WindowServer ya no espera la copia para seguir dibujando.
   En QEMU, en el mejor minuto con el escritorio: 155 cuadros (141 distintos), contra 95 como máximo antes; copia promedio 6,8 ms.
   QEMU no sirve para medir los cuadros por segundo de la Pi.
+
+## 26/12 (noche, segunda parte): la fecha de macOS y una pantalla un poco más chica
+
+- **macOS arrancaba muchas veces con fecha 1 de enero de 1970** (también en la Pi: `LOG-noche.txt` y `LOG-arcoiris.txt`).
+  En el árbol de dispositivos había dos relojes, `pl031-rtc` y `avp-rtc`, y el primero en arrancar le da la hora a
+  macOS. `avp-rtc` lee un registro que nadie atiende y da casi 0. `pack.py` ahora saca `avp-rtc`.
+  - Visto en QEMU con gdb: el kernel recibía 0 en `clock_initialize_calendar` cuando ganaba `avp-rtc`. Sin el nodo,
+    `launchd` muestra la fecha real y no aparece más `Failed to read AvpRtc NVRAM variable`.
+  - Con fecha 1970 todos los archivos nuevos quedaban más viejos que los del sistema (2025). Es la causa más probable de
+    que lsd vuelva a registrar las apps en cada arranque (ver abajo cuando se confirme).
+- **Pantalla de macOS 1152x648** (antes 1280x720): 2,8 veces menos píxeles que 1080p (antes 2,25). La placa de video
+  la sigue agrandando al monitor. Probado en QEMU: el escritorio se ve bien.
+
