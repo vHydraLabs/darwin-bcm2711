@@ -116,3 +116,17 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
 - DumpPanic ya no se cierra cada 2 minutos: pack.py saca /product/util del device tree (como el proyecto original).
 - Con 2 GB, QEMU llega a 68–70 cuadros por minuto a los 17 minutos, sin ningún programa cerrado. El informe del monitor
   dice también cuántas tablas de la reserva usa (pool-tables) y si se llenó (pool-resets).
+
+## 27/12: qué hace macOS en la pantalla negra
+
+- El monitor anota en el LOG, cada 2 minutos, la lista de procesos de macOS (`[mon] ps`) y cuánto procesador usó cada
+  uno (`[mon] busy processes nombre=usuario+kernel`, en muestras de 1/100 s por núcleo).
+- En QEMU, con la pantalla negra después del login, corren WindowServer, Dock, Finder, WallpaperAgent, SystemUIServer y
+  ControlCenter, pero el procesador está al 100 %: lsd (la base de datos de aplicaciones) se lleva casi un cuarto, y
+  después XProtect, ReportCrash, trustd, syspolicyd y coresymbolicationd. lsd además se cae al guardar su base de
+  datos (abort en `_LSDatabaseSave`), y en el arranque siguiente la arma de nuevo.
+- tools/disk.py borra las aplicaciones de Apple salvo Ajustes, Launchpad y Terminal (Finder y Safari no están en
+  /System/Applications): menos trabajo para lsd. tools/light.py apaga además ReportCrash, spindump,
+  coresymbolicationd, osanalyticshelper, los escaneos de XProtect y más agentes de la cuenta de Apple (akd y
+  appleaccountd quedan: Ajustes los usa). Esto cambia el disco: hace falta `bash build.sh --completo` (usa lo ya
+  descargado). No está probado en QEMU, que usa un disco armado en Linux.

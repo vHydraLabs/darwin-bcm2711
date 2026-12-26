@@ -28,7 +28,8 @@ nand_task_scheduler nearbyd netbiosd nfcd nfsconf nfsd oahd ospredictiond powerd
 retimerd rtcreportingd screensharing sntpd softwareupdate_firstrun_tasks softwareupdated symptomsd-diag
 systemstats.analysis systemstats.daily systemstats.microstackshot_periodic tailspind threadradiod timesync.audioclocksyncd
 touchbarserver tracd triald.system ucupdate.plist usbaudiod usbctelemetryd warmd wifiFirmwareLoader wifianalyticsd wifip2pd
-wifivelocityd xartstorageremoted xsan =org.apache.httpd =org.cups.cupsd =org.net-snmp.snmpd =org.openldap.slapd =com.vix.cron"""
+wifivelocityd xartstorageremoted xsan ReportCrash.Root spindump coresymbolicationd osanalytics.osanalyticshelper
+XProtect.daemon.scan XProtect.daemon.scan.startup XProtect.agent.scan mobile.obliteration =org.apache.httpd =org.cups.cupsd =org.net-snmp.snmpd =org.openldap.slapd =com.vix.cron"""
 AGENTS_2 = """AMPArtworkAgent AMPDeviceDiscoveryAgent AMPDevicesAgent AMPLibraryAgent AMPSystemPlayerAgent AOSHeartbeat AOSPushRelay
 AddressBook.AssistantService AddressBook.SourceSync AddressBook.abd AirPlayUIAgent BTServer.le.agent BTServer.cloudpairing BiomeAgent
 CallHistoryPluginHelper CallHistorySyncHelper cloudsettingssyncagent CommCenter ContextStoreAgent ExpansionSlotNotification
@@ -53,7 +54,8 @@ security.keychain-circle-notification seserviced sharingd shazamd sidecar-displa
 siriknowledged sirittsd sociallayerd sportsd spotlightknowledged spotlightknowledged.importer spotlightknowledged.updater stickersd
 storedownloadd suggestd symptomsd-diag.agent synapse.contentlinkingd syncdefaultsd telephonyutilities.callservicesd textunderstandingd
 thermaltrap tipsd translationd transparencyd triald uarppersonalizationd videoconference.camera videosubscriptionsd voicebankingd voicememod
-watchlistd weatherd wifi.WiFiAgent"""
+watchlistd weatherd wifi.WiFiAgent ReportCrash ReportCrash.Self spindump_agent XProtect.agent.scan.startup
+followupd cdpd icloud.fmfd findmy.findmylocateagent.user ap.adservicesd tipsd.launcher appleaccount.agent.followup"""
 # Never turn these off: the login window, the desktop or one of the six applications stops without them.
 KEEP = set("""WindowServer loginwindow hidd logd syslogd notifyd configd cfprefsd.xpc.daemon cfprefsd.xpc.agent distnoted.xpc.daemon distnoted.xpc.agent
 UserEventAgent-System UserEventAgent-Aqua UserEventAgent-LoginWindow opendirectoryd securityd securityd.system secd secinitd trustd trustd.agent

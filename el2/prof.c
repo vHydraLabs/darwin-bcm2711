@@ -13,12 +13,37 @@ static void hot_add(int k, u64 pc) {
     for (u32 i = 0; i < 8; i++) { u32 j = (h + i) & (HOT - 1); if (hot[k][j].pc == pc) { hot[k][j].n++; return; } if (!hot[k][j].pc) { hot[k][j].pc = pc; hot[k][j].n = 1; return; } }
     hot[k][h].pc = pc; hot[k][h].n = 1;                                      /* full: the newest wins */
 }
+#define KERNPROC 0xfffffe0007826560ULL
+#define P_COMM 0x5cc
+static int kread(u64 va, void *out, u32 n) {
+    for (u32 i = 0; i < n; ) {
+        u32 fsc = 0; u64 pa = guest_va(va + i, 0, 0, &fsc); if (!pa) return 0;
+        u32 k = 0x1000 - ((va + i) & 0xfff); if (k > n - i) k = n - i;
+        for (u32 j = 0; j < k; j++) ((u8 *)out)[i + j] = *(volatile u8 *)(pa + j);
+        i += k;
+    }
+    return 1;
+}
+/* Which process each sample was in: TPIDR_EL1 is XNU's current thread; thread->t_tro (0x3d8)->tro_proc (0x18). */
+#define NPC 48
+static struct { char nm[17]; u32 n[2]; } pcpu[4][NPC];
+static void proc_add(u32 c, int kern) {
+    u64 t = RD(tpidr_el1), tro = 0, p = 0; char nm[17];
+    if (t >> 40 != 0xfffffe || !kread(t + 0x3d8, &tro, 8) || tro >> 40 != 0xfffffe || !kread(tro + 0x18, &p, 8) || p >> 40 != 0xfffffe || !kread(p + P_COMM, nm, 16)) return;
+    nm[16] = 0; u32 h = 0; for (int i = 0; i < 16 && nm[i]; i++) h = h * 31 + (u8)nm[i];
+    for (u32 i = 0; i < NPC; i++) {
+        u32 j = (h + i) % NPC; char *q = pcpu[c][j].nm; int same = 1;
+        if (!q[0]) { for (int k = 0; k < 17; k++) q[k] = nm[k]; pcpu[c][j].n[kern]++; return; }
+        for (int k = 0; k < 17; k++) { if (q[k] != nm[k]) { same = 0; break; } if (!q[k]) break; }
+        if (same) { pcpu[c][j].n[kern]++; return; }
+    }
+}
 void prof_sample(Frame *f) {
     u32 c = cpuid(), el = f->spsr >> 2 & 3, fsc;
-    if (el == 0) { samp[c][0]++; if (c == 0) hot_add(1, f->elr & ~0xfffULL); return; }
+    if (el == 0) { samp[c][0]++; if (c == 0) hot_add(1, f->elr & ~0xfffULL); proc_add(c, 0); return; }
     u64 pa = guest_va(f->elr - 4, 0, 0, &fsc);
     if (pa && *(volatile u32 *)pa == 0xd503207f) { samp[c][2]++; return; }                  /* just woken from WFI */
-    samp[c][1]++; if (c == 0) hot_add(0, f->elr & ~0xffULL);
+    samp[c][1]++; if (c == 0) hot_add(0, f->elr & ~0xffULL); proc_add(c, 1);
 }
 static void logdec(u64 v) { char b[24]; int i = 0; do b[i++] = (char)('0' + v % 10); while (v /= 10); while (i) putch(b[--i]); }
 static u32 pct(u64 a, u64 b) { return b ? (u32)(a * 1000 / b) : 0; }                      /* tenths of a percent */
@@ -52,5 +77,37 @@ void prof_report(u64 ticks) {
         }
         for (u32 i = 0; i < HOT; i++) hot[k][i].pc = hot[k][i].n = 0;
     }
+    /* Busy processes: samples in each, user+kernel, of all cores (100 a second each). */
+    LOG("\n[mon] busy processes");
+    for (int r = 0; r < 14; r++) {
+        u32 bc = 0, bi = 0, bn = 0;
+        for (u32 c = 0; c < 4; c++) for (u32 i = 0; i < NPC; i++) if (pcpu[c][i].n[0] + pcpu[c][i].n[1] > bn) { bn = pcpu[c][i].n[0] + pcpu[c][i].n[1]; bc = c; bi = i; }
+        if (!bn) break;
+        char *nm = pcpu[bc][bi].nm; u32 u = 0, kk = 0;
+        for (u32 c = 0; c < 4; c++) for (u32 i = 0; i < NPC; i++) {
+            char *q = pcpu[c][i].nm; int same = q[0] != 0;
+            for (int k = 0; same && k < 17; k++) { if (q[k] != nm[k]) same = 0; else if (!q[k]) break; }
+            if (same && !(c == bc && i == bi)) { u += pcpu[c][i].n[0]; kk += pcpu[c][i].n[1]; pcpu[c][i].n[0] = pcpu[c][i].n[1] = 0; }
+        }
+        u += pcpu[bc][bi].n[0]; kk += pcpu[bc][bi].n[1]; pcpu[bc][bi].n[0] = pcpu[bc][bi].n[1] = 0;
+        LOG(" "); LOG(nm); LOG("="); logdec(u); LOG("+"); logdec(kk);
+    }
+    for (u32 c = 0; c < 4; c++) for (u32 i = 0; i < NPC; i++) { pcpu[c][i].nm[0] = 0; pcpu[c][i].n[0] = pcpu[c][i].n[1] = 0; }
     LOG("\n");
+}
+
+/* The processes macOS has, by name, from the kernel's list (xnu-11417 24G90: kernproc, proc.p_list, p_comm). Read
+ * through the guest's own tables; the list can change while we walk it, so every step is checked and bounded. */
+void ps_report(void) {
+    u64 p = 0; char nm[18]; int n = 0;
+    if (!kread(KERNPROC, &p, 8) || !kread(p + P_COMM, nm, 17)) return;
+    nm[17] = 0; if (nm[0] != 'k' || nm[1] != 'e' || nm[2] != 'r') { LOG("[mon] ps: no kernel_task\n"); return; }
+    LOG("[mon] ps");
+    for (int i = 0; i < 1500 && p >> 40 == 0xfffffe; i++) {
+        if (!kread(p + P_COMM, nm, 17)) break;
+        nm[17] = 0; if (i) { putch(' '); LOG(nm); n++; }
+        u64 prev; if (!kread(p + 8, &prev, 8) || prev < 0xfffffe0010000000ULL) break;
+        p = prev;
+    }
+    LOG(" ("); logdec(n); LOG(")\n");
 }

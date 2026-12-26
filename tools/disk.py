@@ -47,6 +47,10 @@ CRYPTEX_SKIP_DIRS = ("System/Library/Extensions",)                # Intel and AM
 LINKS = {"System/Library/dyld": "../../System/Cryptexes/OS/System/Library/dyld",
          "System/DriverKit/System/Library/dyld": "../../../../System/Volumes/Preboot/Cryptexes/OS/System/DriverKit/System/Library/dyld"}
 ACCOUNT = ("pi", "raspberry")
+# Apple's applications: only System Settings, Launchpad and Terminal stay (Finder is in CoreServices, Safari in its cryptex).
+# Fewer applications is also less work for lsd, which indexes every one at start.
+APPS_KEEP = {"System Settings.app", "Launchpad.app", "Utilities"}
+UTILITIES_KEEP = {"Terminal.app"}
 
 # GPT partitions after Macintosh HD: (type, name, template). The templates are the containers mkapfs (linux-apfs/apfsprogs)
 # made for the QEMU disk, with the volume roles set by tools/apfsvol.py: empty volumes, no files, nothing of Apple's. Only
@@ -295,6 +299,9 @@ def build(d, img, size, boot_uuid=SYSTEM_UUID):
 
         say("Sacando lo que la Pi no usa...")
         for t in TRIM: rm(*sorted((S / t).iterdir()) if (S / t).is_dir() else ())
+        apps = S / "System/Applications"
+        if not (apps / "System Settings.app").is_dir() or not (apps / "Utilities/Terminal.app").is_dir(): stop("no encuentro Ajustes o Terminal en el sistema")
+        rm(*sorted(p for p in apps.iterdir() if p.name not in APPS_KEEP), *sorted(p for p in (apps / "Utilities").iterdir() if p.name not in UTILITIES_KEEP))
         say("Copiando la plantilla de Data, y la cuenta pi...")
         run("ditto", "--nopreserveHFSCompression", S / "System/Library/Templates/Data", D)
         import macos_account
