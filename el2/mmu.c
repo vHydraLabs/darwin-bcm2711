@@ -283,7 +283,10 @@ static void share_l3(Space *s, u64 va) {
     sh[nsh].gl3 = (u64)g; sh[nsh].tattr = tat; sh[nsh].table = t; sh[nsh].slice = slice; nsh++;
     DSB(); *e2 = t | 3;
 }
+static u64 pool_flushes;
 u64 shared_tables(void) { return nsh; }
+u64 pool_resets(void) { return pool_flushes; }
+u64 pool_used(void) { return tables_used; }
 static void install(Space *s, u64 va, Walk *w) {
     va &= VA47;
     for (int again = 0; again < 2; again++) {
@@ -326,7 +329,7 @@ static void install(Space *s, u64 va, Walk *w) {
             if (code) { if ((RD(ctr_el0) >> 14 & 3) == 3) __asm__ volatile("dsb ish\nisb"); else drop_icache(); }   /* PIPT: lines by address are enough */
             DSB(); return;
         }
-        flush_everything(); /* pool exhausted: start over, as a TLB would */
+        pool_flushes++; flush_everything(); /* pool exhausted: start over, as a TLB would */
     }
     LOG("[mon] shadow pool too small\n"); for (;;);
 }

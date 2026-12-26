@@ -68,6 +68,9 @@ def device_tree(raw, a, mem_size, freq, rd, tc):
         for c in list(dt.children.get(path, [])): drop(c)
         dt.children[path.rsplit("/", 1)[0]].remove(path); del dt.nodes[path]
     for i in range(a.cpus, 32): drop(f"/device-tree/cpus/cpu{i}")
+    # With /product/util, AppleNVMe reports panic-log access and DumpPanic asks for an NVMe panic-log service no
+    # driver publishes, then crashes on every launch (launchd restarts it every ~2 min). Without it, it carries on.
+    drop("/device-tree/product/util")
     for i in range(a.cpus):
         p = f"/device-tree/cpus/cpu{i}"
         for k in ("timebase-frequency", "clock-frequency", "fixed-frequency"): dt.set(p, k, q(freq))

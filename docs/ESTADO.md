@@ -113,3 +113,6 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
   4 GB o más. En una de 2 GB el monitor lo dice en pantalla y se para (para esa: `--ram-top 0x80000000`). Más arriba
   de 0xC0000000 está el PCIe virtual: para darle más habría que moverlo.
 - Probado en QEMU con un modelo de Pi 4 de 4 GB: arranca igual y no mata ningún programa (antes, 35 en el mismo tramo).
+- DumpPanic ya no se cierra cada 2 minutos: pack.py saca /product/util del device tree (como el proyecto original).
+- Con 2 GB, QEMU llega a 68–70 cuadros por minuto a los 17 minutos, sin ningún programa cerrado. El informe del monitor
+  dice también cuántas tablas de la reserva usa (pool-tables) y si se llenó (pool-resets).

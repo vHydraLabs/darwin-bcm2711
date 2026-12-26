@@ -34,7 +34,7 @@ void prof_report(u64 ticks) {
     extern u64 fault_kind[6], tlbi_kind[3];
     LOG("\n[mon] faults kernel-data="); logdec(fault_kind[0]); LOG(" kernel-code="); logdec(fault_kind[1]); LOG(" user-data="); logdec(fault_kind[2]);
     LOG(" user-code="); logdec(fault_kind[3]); LOG(" to-macos="); logdec(fault_kind[4]);
-    { extern u64 shared_tables(void); LOG(" shared-tables="); logdec(shared_tables()); } LOG(" tlbi-range="); logdec(tlbi_kind[0]); LOG(" tlbi-all="); logdec(tlbi_kind[1]); LOG(" tlbi-page="); logdec(tlbi_kind[2]);
+    { extern u64 shared_tables(void), pool_resets(void), pool_used(void); LOG(" shared-tables="); logdec(shared_tables()); LOG(" pool-tables="); logdec(pool_used()); LOG(" pool-resets="); logdec(pool_resets()); } LOG(" tlbi-range="); logdec(tlbi_kind[0]); LOG(" tlbi-all="); logdec(tlbi_kind[1]); LOG(" tlbi-page="); logdec(tlbi_kind[2]);
     for (u32 i = 0; i < 6; i++) fault_kind[i] = 0; for (u32 i = 0; i < 3; i++) tlbi_kind[i] = 0;
     LOG("\n[mon] kernel-emul");
     for (int r = 0; r < 6; r++) {
