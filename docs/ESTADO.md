@@ -152,4 +152,8 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
 - **lsd** sigue siendo lo que más tarda: en cada arranque arma de nuevo su base de datos
   (`rebuildDatabaseContentForFrameworkAtURL`, `_LSHoistLibraryItems`) y los demás programas esperan su candado
   (`syncRead`). Ya no se cae al guardarla. En un arranque no pasó por la carga de una base guardada
-  (CSStore2::Store::_Create): no encuentra una. En estudio.
+  (CSStore2::Store::_Create): no encuentra una. En QEMU macOS avisa "Your disk is almost full" y APFS pide liberar
+  13 GB que no encuentra: el disco de prueba de QEMU es de 20,5 GB. Con poco espacio macOS borra cachés, y la base de
+  lsd podría ser una de ellas. En la Pi el disco ocupa el pendrive entero (256 GB): ahí no debería pasar. Falta
+  confirmarlo con el LOG.TXT de la Pi (`[mon] boot seconds` del segundo arranque y si lsd sigue arriba en
+  `[mon] busy processes`).
