@@ -108,7 +108,7 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
 ## 27/12: más memoria para macOS
 
 - El LOG de una noche entera en la Pi: macOS llegó a la sesión (puntero y una notificación), pero sin fondo, Dock ni
-  barra de menú, y se pasó la noche matando programas por falta de memoria (jetsam). Tenía 1 GB.
+  barra de menú. En un momento cerró de una vez 49 programas inactivos por falta de memoria (jetsam). Tenía 1 GB.
 - Ahora macOS tiene 2 GB (de 0x40000000 a 0xC0000000, `--ram-top 0xC0000000` por defecto): la Pi tiene que ser de
   4 GB o más. En una de 2 GB el monitor lo dice en pantalla y se para (para esa: `--ram-top 0x80000000`). Más arriba
   de 0xC0000000 está el PCIe virtual: para darle más habría que moverlo.
@@ -130,3 +130,26 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
   coresymbolicationd, osanalyticshelper, los escaneos de XProtect y más agentes de la cuenta de Apple (akd y
   appleaccountd quedan: Ajustes los usa). Esto cambia el disco: hace falta `bash build.sh --completo` (usa lo ya
   descargado). No está probado en QEMU, que usa un disco armado en Linux.
+
+## 26/12 (tarde): menos paradas en el monitor y mediciones
+
+- **crc32 de libz**: usaba PMULL, que el Cortex-A72 no tiene; el monitor lo emulaba instrucción por instrucción, unas
+  8 paradas cada 64 bytes. Mientras lsd guardaba y revisaba su base de datos eran hasta 12 millones de paradas en 2
+  minutos (un tercio del tiempo del monitor). Ahora el monitor corre la función entera con la instrucción CRC32X de la
+  Pi (mismo resultado, comprobado contra una simulación del código de Apple). Paradas por cripto a los 10 minutos:
+  920 mil antes, 62 mil ahora.
+- **Trampolines en las colas de páginas de código de Apple**: apagados. La página es la del archivo: cuando macOS la
+  volvía a leer del disco el trampolín desaparecía, y WindowServer se cayó justo en uno (prueba de 1 GB).
+- **SCTLR_EL1**: cada excepción desde un programa lo leía (una parada, unas 5000 por segundo) para prender la
+  autenticación de punteros, que el A72 no tiene. Ya no.
+- **LOG.TXT** ahora tiene `[mon] boot seconds` (segundos desde que se prende hasta launchd, WindowServer,
+  loginwindow, Dock, Finder, WallpaperAgent, SystemUIServer y ControlCenter), `[mon] busy process N` (algunas
+  direcciones de los 3 procesos que más usan) y, por minuto, `dsp: last minute: N frames, M changed, copy X us`
+  (cuadros, cuántos cambiaron algún píxel de verdad y cuánto tarda copiar cada uno).
+- Medido en QEMU (no en la Pi): primer arranque con disco limpio, Dock y Finder a los 1440 s; arranques siguientes
+  sobre el mismo disco, a los 570–680 s. Copiar un cuadro: 11–20 ms en QEMU. El escritorio se ve (Dock, barra de
+  menú, Finder); el fondo es amarillo porque el disco de QEMU no tiene el arreglo de tools/light.py.
+- **lsd** sigue siendo lo que más tarda: en cada arranque arma de nuevo su base de datos
+  (`rebuildDatabaseContentForFrameworkAtURL`, `_LSHoistLibraryItems`) y los demás programas esperan su candado
+  (`syncRead`). Ya no se cae al guardarla. En un arranque no pasó por la carga de una base guardada
+  (CSStore2::Store::_Create): no encuentra una. En estudio.
