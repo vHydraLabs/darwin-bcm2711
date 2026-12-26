@@ -62,6 +62,14 @@ static u64 monitor(u64 op, u64 *b, u64 *c) {                /* el2/main.c: 0 des
 static const char *chan_name(void *c) { (void)c; return "PiDisplay"; }
 
 /* A kernel mapping of a surface's memory. WindowServer swaps between a few surfaces: keep those mapped. */
+/* WindowServer and the kernel may write a surface through a mapping that skips the data cache (write-combining), while
+ * ours reads through the cache: on the Pi the cache then hands back old bytes, 64 at a time (16 pixels), which showed as
+ * coloured dashes all over the screen. QEMU has no caches, so it never showed there. Drop our cached copy first. */
+static void uncached(const u8 *p, u64 n) {
+    for (u64 a = (u64)p & ~63UL, e = (u64)p + n; a < e; a += 64) __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+    __asm__ volatile("dsb ish" ::: "memory");
+}
+
 static u8 *surface_pixels(State *s, void *surf) {
     void *md = SURFACE_MD(surf); u32 k = 0;
     if (!md) return 0;
@@ -129,6 +137,7 @@ u64 dsp_swap(void *d, void *surf) {
     s32 cx0 = s->cur_x & ~15, cx1 = s->cur_x + (s32)s->cur_w, cy0 = s->cur_y, cy1 = s->cur_y + (s32)s->cur_h;
     for (u32 y = 0; y < h; y++) {
         const u8 *in = src + y * row; u32 *b = s->base + (u64)y * s->w; u8 *o = s->fb + (u64)y * s->pitch;
+        uncached(in, (u64)w * (fmt == 'RGhA' ? 8 : 4));
         int cur = s->cur_on && (s32)y >= cy0 && (s32)y < cy1;
         for (u32 x = 0; x < w; x += 16) {
             u32 n = w - x < 16 ? w - x : 16; const u64 *p = (const u64 *)(in + x * 4); u64 *q = (u64 *)(b + x);
@@ -157,6 +166,7 @@ u64 dsp_cursor(void *d, void *surf, s32 x, s32 y) {
             src = surface_pixels(s, surf); u32 fmt = SURFACE_FORMAT(surf); if (fmt != 'BGRA') src = 0;
             if (src) {
                 u64 row = SURFACE_ROW(surf); s->cur_w = SURFACE_W(surf) < CUR ? SURFACE_W(surf) : CUR; s->cur_h = SURFACE_H(surf) < CUR ? SURFACE_H(surf) : CUR;
+                uncached(src, row * s->cur_h);
                 for (u32 j = 0; j < s->cur_h; j++) for (u32 i = 0; i < s->cur_w; i++) s->cursor[j * CUR + i] = ((const u32 *)(src + j * row))[i];
                 s->cur_surface = surf; s->cur_seed = seed; fresh = 1;
             } else surf = 0;

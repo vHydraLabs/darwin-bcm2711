@@ -59,3 +59,16 @@ Probado en QEMU con el mismo procesador que la Pi 4 (antes las pruebas usaban un
   qué arreglar después.
 - En QEMU el A72 es mucho más lento que el A76: a los 25 minutos ya corren WindowServer, Dock, Finder y el fondo,
   y en la pantalla se ve el cursor.
+
+## 26/12: primer arranque en la Pi real
+
+macOS completo arrancó desde el pendrive en la Pi 4: el texto y el logo se ven bien, llegan WindowServer, Finder y
+loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la placa:
+
+- Al tomar macOS la pantalla, rayas de colores en toda la pantalla. macOS escribe la imagen sin pasar por la caché y
+  el driver la leía a través de ella: en la Pi leía datos viejos de a 64 bytes (16 píxeles). QEMU no tiene caché, por
+  eso ahí nunca pasó. El driver ahora descarta su copia en caché antes de copiar cada fila.
+- macOS mataba Finder (41 veces), loginwindow y WindowServer con "CODE SIGNING: rejecting invalid page": el monitor
+  cambia páginas de código para el A72 y macOS, al revisarlas otra vez, las da por corruptas. `cs_invalid_page` ahora
+  deja usar la página y no mata a nadie (parche de kernel en `xlate/patches.py`).
+- En la Pi, lo que más para en el monitor es PMULL (GCM, cifrado): unos 36 millones de veces. Próximo a arreglar.

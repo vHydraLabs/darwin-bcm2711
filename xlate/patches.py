@@ -12,6 +12,11 @@ PATCHES = [
     # SECURITY: opening a program checks the hash of its first page as cached, and el2/emul.c rewrites cached pages
     # (pointer authentication), so a second open would fail. Pages are still checked when they come from the disk.
     (0xFFFFFE00083B44F8, 0x370000A8, (NOP,), "parse_machfile, first page: ignore 'tainted'"),
+    # SECURITY: el2/emul.c and el2/tramp.c rewrite code pages in place for the Cortex-A72 (pointer authentication, atomics,
+    # crypto), so when XNU checks such a page again it finds it "tainted" and kills the process: on the Pi it killed
+    # Finder, loginwindow and WindowServer. cs_invalid_page (found by its "final status" message) now lets the page be
+    # used and kills nothing: *cs_killed = FALSE, return FALSE. Pages are still hashed when they come from the disk.
+    (0xFFFFFE00082DE8A4, PACIBSP, (0xB4000041, 0xB900003F, 0x52800000, RET), "cs_invalid_page -> allow, kill nothing"),
     # No Secure Enclave to supply the blob; without this the call waits forever.
     (0xFFFFFE0008AC27D0, PACIBSP, ret(2), "AppleImage4 __darwin_trap_ignition_get_blob -> ENOENT"),
     # AppleKeyStore: nothing below can be answered without a Secure Enclave, and each call would wait forever.
