@@ -26,24 +26,35 @@ static int kread(u64 va, void *out, u32 n) {
 }
 /* Which process each sample was in: TPIDR_EL1 is XNU's current thread; thread->t_tro (0x3d8)->tro_proc (0x18). */
 #define NPC 48
-static struct { char nm[17]; u32 n[2]; } pcpu[4][NPC];
-static void proc_add(u32 c, int kern) {
+static struct { char nm[17]; u32 n[2]; u64 at[2][4]; } pcpu[4][NPC];   /* at: a few recent pc of its user and kernel samples */
+/* Boot milestones: the first sample seen in each of these processes, in counter ticks since power-on. */
+static const char *const mile[] = {"launchd", "WindowServer", "loginwindow", "Dock", "Finder", "WallpaperAgent", "SystemUIServer", "ControlCenter"};
+#define NMILE (sizeof mile / sizeof *mile)
+static u64 mile_t[NMILE];
+static void milestone(const char *nm) {
+    for (u32 i = 0; i < NMILE; i++) {
+        if (mile_t[i]) continue;
+        const char *a = mile[i]; int k = 0; while (a[k] && a[k] == nm[k]) k++;
+        if (!a[k] && !nm[k]) { mile_t[i] = RD(cntpct_el0) | 1; return; }
+    }
+}
+static void proc_add(u32 c, int kern, u64 pc) {
     u64 t = RD(tpidr_el1), tro = 0, p = 0; char nm[17];
     if (t >> 40 != 0xfffffe || !kread(t + 0x3d8, &tro, 8) || tro >> 40 != 0xfffffe || !kread(tro + 0x18, &p, 8) || p >> 40 != 0xfffffe || !kread(p + P_COMM, nm, 16)) return;
-    nm[16] = 0; u32 h = 0; for (int i = 0; i < 16 && nm[i]; i++) h = h * 31 + (u8)nm[i];
+    nm[16] = 0; milestone(nm); u32 h = 0; for (int i = 0; i < 16 && nm[i]; i++) h = h * 31 + (u8)nm[i];
     for (u32 i = 0; i < NPC; i++) {
         u32 j = (h + i) % NPC; char *q = pcpu[c][j].nm; int same = 1;
-        if (!q[0]) { for (int k = 0; k < 17; k++) q[k] = nm[k]; pcpu[c][j].n[kern]++; return; }
-        for (int k = 0; k < 17; k++) { if (q[k] != nm[k]) { same = 0; break; } if (!q[k]) break; }
-        if (same) { pcpu[c][j].n[kern]++; return; }
+        if (!q[0]) for (int k = 0; k < 17; k++) q[k] = nm[k];
+        else for (int k = 0; k < 17; k++) { if (q[k] != nm[k]) { same = 0; break; } if (!q[k]) break; }
+        if (same) { pcpu[c][j].at[kern][pcpu[c][j].n[kern] & 3] = pc; pcpu[c][j].n[kern]++; return; }
     }
 }
 void prof_sample(Frame *f) {
     u32 c = cpuid(), el = f->spsr >> 2 & 3, fsc;
-    if (el == 0) { samp[c][0]++; if (c == 0) hot_add(1, f->elr & ~0xfffULL); proc_add(c, 0); return; }
+    if (el == 0) { samp[c][0]++; if (c == 0) hot_add(1, f->elr & ~0xfffULL); proc_add(c, 0, f->elr); return; }
     u64 pa = guest_va(f->elr - 4, 0, 0, &fsc);
     if (pa && *(volatile u32 *)pa == 0xd503207f) { samp[c][2]++; return; }                  /* just woken from WFI */
-    samp[c][1]++; if (c == 0) hot_add(0, f->elr & ~0xffULL); proc_add(c, 1);
+    samp[c][1]++; if (c == 0) hot_add(0, f->elr & ~0xffULL); proc_add(c, 1, f->elr);
 }
 static void logdec(u64 v) { char b[24]; int i = 0; do b[i++] = (char)('0' + v % 10); while (v /= 10); while (i) putch(b[--i]); }
 static u32 pct(u64 a, u64 b) { return b ? (u32)(a * 1000 / b) : 0; }                      /* tenths of a percent */
@@ -77,8 +88,13 @@ void prof_report(u64 ticks) {
         }
         for (u32 i = 0; i < HOT; i++) hot[k][i].pc = hot[k][i].n = 0;
     }
+    /* Seconds from power-on to when each of these processes was first seen, in a sample or in the 2-minute process list
+ * (0: not yet). The list makes it at most 2 minutes late for a process that never runs while sampled. */
+    { u64 hz = RD(cntfrq_el0); LOG("\n[mon] boot seconds now="); logdec(RD(cntpct_el0) / hz);
+      for (u32 i = 0; i < NMILE; i++) { LOG(" "); LOG(mile[i]); LOG("="); logdec(mile_t[i] / hz); } }
     /* Busy processes: samples in each, user+kernel, of all cores (100 a second each). */
     LOG("\n[mon] busy processes");
+    u64 top_at[3][2][4] = {{{0}}};
     for (int r = 0; r < 14; r++) {
         u32 bc = 0, bi = 0, bn = 0;
         for (u32 c = 0; c < 4; c++) for (u32 i = 0; i < NPC; i++) if (pcpu[c][i].n[0] + pcpu[c][i].n[1] > bn) { bn = pcpu[c][i].n[0] + pcpu[c][i].n[1]; bc = c; bi = i; }
@@ -89,10 +105,15 @@ void prof_report(u64 ticks) {
             for (int k = 0; same && k < 17; k++) { if (q[k] != nm[k]) same = 0; else if (!q[k]) break; }
             if (same && !(c == bc && i == bi)) { u += pcpu[c][i].n[0]; kk += pcpu[c][i].n[1]; pcpu[c][i].n[0] = pcpu[c][i].n[1] = 0; }
         }
-        u += pcpu[bc][bi].n[0]; kk += pcpu[bc][bi].n[1]; pcpu[bc][bi].n[0] = pcpu[bc][bi].n[1] = 0;
+        u += pcpu[bc][bi].n[0]; kk += pcpu[bc][bi].n[1];
+        if (r < 3) for (u32 k = 0; k < 2; k++) for (u32 i = 0; i < 4 && i < pcpu[bc][bi].n[k]; i++) top_at[r][k][i] = pcpu[bc][bi].at[k][i];
+        pcpu[bc][bi].n[0] = pcpu[bc][bi].n[1] = 0;
         LOG(" "); LOG(nm); LOG("="); logdec(u); LOG("+"); logdec(kk);
     }
     for (u32 c = 0; c < 4; c++) for (u32 i = 0; i < NPC; i++) { pcpu[c][i].nm[0] = 0; pcpu[c][i].n[0] = pcpu[c][i].n[1] = 0; }
+    /* The three busiest: where a few of their last samples were, user then kernel. */
+    for (u32 r = 0; r < 3; r++) { LOG("\n[mon] busy process "); logdec(r + 1);
+        for (u32 k = 0; k < 2; k++) for (u32 i = 0; i < 4; i++) if (top_at[r][k][i]) logkv(k ? "k" : "u", top_at[r][k][i]); }
     LOG("\n");
 }
 
@@ -105,7 +126,7 @@ void ps_report(void) {
     LOG("[mon] ps");
     for (int i = 0; i < 1500 && p >> 40 == 0xfffffe; i++) {
         if (!kread(p + P_COMM, nm, 17)) break;
-        nm[17] = 0; if (i) { putch(' '); LOG(nm); n++; }
+        nm[17] = 0; if (i) { putch(' '); LOG(nm); n++; nm[16] = 0; milestone(nm); }
         u64 prev; if (!kread(p + 8, &prev, 8) || prev < 0xfffffe0010000000ULL) break;
         p = prev;
     }

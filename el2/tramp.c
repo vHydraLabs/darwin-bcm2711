@@ -119,6 +119,12 @@ static int write_tail(u64 slide, s64 at, u32 w, u64 back) {                /* wo
     sync_code((u64)g, 4 * n); return n;
 }
 /* A zero word ran at `pc`: the page that held a trampoline came back from disk without it. Write it again (1) or 0. */
+/* Trampolines in the zero tails of Apple's __TEXT pages: off. Those pages are the files' own: when macOS drops one and
+ * reads it again the trampoline is gone, and in tests on a fresh disk lsd's database and WindowServer's objects came out
+ * corrupted with them on. Without them, an atomic with no room near it is emulated each time (slower, but right). */
+#ifndef TAILS
+#define TAILS 0
+#endif
 int tramp_refill(u64 pc) {
     s64 slide = mmu_cache_slide(); if (slide < 0) return 0;
     s64 u = (s64)(pc - TRAMP_REGION - slide); int ok = 0;
@@ -140,7 +146,7 @@ void tramp_patch(u64 pc, u32 w) {
     if (k < 64 && site[h].off) { at = site[h].at; if (site[h].tail && !write_tail(slide, at, w, pc + 4)) { give(); return; } }   /* back from disk, or another slide */
     else {
         int i = k < 64 ? pick(u, slide) : -1;
-        if (i < 0 && k < 64) {
+        if (i < 0 && k < 64 && TAILS) {
             static u8 tried[NTAIL]; u32 ti = 0, n = 0; for (u32 j = 0; j < NTAIL; j++) tried[j] = 0;
             for (int t = 0; t < 32 && !n; t++) { at = pick_tail((s64)u, &ti, tried); if (at == 1) break; tried[ti] = 1; n = write_tail(slide, at, w, pc + 4); }
             if (!n) { tramp_stats[2]++; give(); return; }

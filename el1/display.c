@@ -46,6 +46,7 @@ typedef struct {
     void *cur_surface; u32 cur_seed, cur_w, cur_h, cur_on; s32 cur_x, cur_y;
     struct { void *md; u8 *va; u32 used; } map[MAPS]; u32 clock; void *maps[MAPS];
     u32 changed, ticks, frames0, changed_all;               /* for the log: what reached the screen */
+    u32 real, real0; u64 swap_t, swap_max;                  /* frames that changed a pixel; time spent copying them */
 } State;
 /* Apple's variadic functions take their variable arguments on the stack only: fill the registers first. */
 static void say(const char *f, u64 a, u64 b, u64 c, u64 d, u64 e) {
@@ -129,6 +130,7 @@ static void take_screen(State *s) {
 u64 dsp_swap(void *d, void *surf) {
     State *s = state(d); const u8 *src = surf ? surface_pixels(s, surf) : 0;
     if (!src) return 0;
+    u64 t0; __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(t0)); u32 before = s->changed_all;
     u32 w = SURFACE_W(surf), h = SURFACE_H(surf), fmt = SURFACE_FORMAT(surf); u64 row = SURFACE_ROW(surf); u32 line[64];
     int plain = fmt == 'BGRA' || fmt == 'BGRX' || !fmt;
     if (s->frames++ < 3) say("dsp: swap %u: %ux%u, %u bytes per row, format %x\n", s->frames, w, h, row, fmt);
@@ -157,6 +159,8 @@ u64 dsp_swap(void *d, void *surf) {
     }
     if (s->cur_on) compose(s, cx0, cy0, (cx1 + 15) & ~15, cy1);
     __asm__ volatile("dsb st");
+    u64 t1; __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(t1)); t1 -= t0; s->swap_t += t1; if (t1 > s->swap_max) s->swap_max = t1;
+    if (s->changed_all != before) s->real++;
     return s->busy = 1;
 }
 
@@ -186,7 +190,12 @@ u64 dsp_cursor(void *d, void *surf, s32 x, s32 y) {
 /* Replaces the block of the 16 ms timer that swap_begin_gated() keeps armed: finish the frame shown by dsp_swap(), start the next. */
 void dsp_tick(void *block) {
     void *d = PTR(block, 32); State *s = state(d);
-    if (++s->ticks % 3750 == 0) { say("dsp: last minute: %u frames\n", s->frames - s->frames0, 0, 0, 0, 0); s->frames0 = s->frames; }
+    if (++s->ticks % 3750 == 0) {
+        /* frames: swaps; changed: those that changed at least one pixel (the real ones); copy: microseconds per swap (54 MHz counter) */
+        u32 n = s->frames - s->frames0;
+        say("dsp: last minute: %u frames, %u changed, copy %u us average %u us longest\n", n, s->real - s->real0, n ? (u32)(s->swap_t / n / 54) : 0, (u32)(s->swap_max / 54), 0);
+        s->frames0 = s->frames; s->real0 = s->real; s->swap_t = s->swap_max = 0;
+    }
     if (s->busy) { s->busy = 0; CALL(void, VT(d, 407), void *)(d); }
     CALL(void, VT(d, 402), void *)(d);
 }

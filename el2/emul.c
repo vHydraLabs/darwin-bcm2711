@@ -166,6 +166,11 @@ static const struct { u32 at, n; u32 from[8], to[8]; const char *what; u32 ret; 
                {0x0000a5e4, 0x90000007, 0x910d00e7, 0x4c4068f0, 0x6e3f1fff, 0x3dc0007e, 0xb940f086, 0x4e1203de}, "corecrypto: aes_ctr_crypt in the monitor", 0, 0, 0},
     {0x3f0, 8, {0xd503245f, 0xb5000042, 0xd65f03c0, 0xb940f005, 0x710280bf, 0x540000e0, 0x710300bf, 0x540000a0},
                {0x0000a5e5, 0xb5000042, 0xd65f03c0, 0xb940f005, 0x710280bf, 0x540000e0, 0x710300bf, 0x540000a0}, "corecrypto: ccaes_arm_encrypt_cbc in the monitor", 0, 0, 0},
+    /* libz's crc32 folds 16-byte blocks with PMULL, which the A72 does not have: it stopped here about 8 times for every
+       64 bytes, millions of times a minute while lsd checked and saved its database (a third of all the time spent in the
+       monitor). Its vector part becomes a mark that the monitor runs with the A72's own CRC32 instructions (fn_crc32). */
+    {0x820, 8, {0xb0000023, 0x6e201c00, 0x4cdf7821, 0x91210063, 0x4e041c00, 0x4c402870, 0x6e211c00, 0x71004042},
+               {0x0000a5e6, 0x6e201c00, 0x4cdf7821, 0x91210063, 0x4e041c00, 0x4c402870, 0x6e211c00, 0x71004042}, "libz: crc32 in the monitor", 0, 0, 0},
 };
 static int user_patches(volatile u32 *p, u32 pc, u64 *x0) {
     int done = 0;
@@ -591,6 +596,23 @@ static int fn_sha1(Frame *f, u64 pc, u64 spsr) {
     if (k < n) { f->x[1] = n - k; f->x[2] = p; return 1; }          /* elr stays at the call: the rest next time */
     WR(elr_el1, f->x[30]); return 1;
 }
+/* libz's vector crc32(w0 = CRC so far, not inverted; x1 = data; w2 = length) folds max(16, w2 & ~15) bytes and returns
+   the CRC in w0: the same as the CRC32X instruction over those bytes (checked against a simulation of Apple's code). */
+static int fn_crc32(Frame *f, u64 pc, u64 spsr) {
+    u32 c = (u32)f->x[0]; s32 len = (s32)f->x[2]; u64 va = f->x[1], n = len <= 16 ? 16 : (u64)len & ~15ULL, k = n < 0x40000 ? n : 0x40000;
+    for (u64 d = 0; d < k;) {
+        int ab = 0; const u8 *p = ptr(f, va + d, 0, 1, pc, spsr, &ab); if (ab || !p) return 2;
+        u64 m = 4096 - ((va + d) & 4095); if (m > k - d) m = k - d;
+        u64 i = 0;
+        for (; i < m && ((u64)(p + i) & 7); i++) __asm__("crc32b %w0, %w0, %w1" : "+r"(c) : "r"((u32)p[i]));
+        for (; i + 8 <= m; i += 8) __asm__("crc32x %w0, %w0, %1" : "+r"(c) : "r"(*(const u64 *)(p + i)));
+        for (; i < m; i++) __asm__("crc32b %w0, %w0, %w1" : "+r"(c) : "r"((u32)p[i]));
+        d += m;
+    }
+    f->x[0] = c;
+    if (k < n) { f->x[1] = va + k; f->x[2] = (u32)(len - (s32)k); return 1; }    /* elr stays at the call: the rest next time */
+    WR(elr_el1, f->x[30]); return 1;
+}
 static int fn_aes(Frame *f, u32 w, u64 pc, u64 spsr) {
     if (!ready) aes_init();
     if (w == 0xa5e1) {                                     /* AccelerateCrypto_ecb_AES_encrypt(ctx, nblocks, in, out) -> 0 */
@@ -640,12 +662,13 @@ int emulate(Frame *f, u32 w, int el0, u64 pc, u64 spsr) {
     if (el0) { u32 l = ldraa_to_ldr(w); if (l && patch_word(pc, w, l)) return 1; }   /* elr stays at pc: it runs again as LDR */
     if (el0 && (w == 0xa5e4 || w == 0xa5e5)) { r = fn_aes_modes(f, w, pc, spsr); emul_count[1]++; return r; }
     if (el0 && w == 0xa5e3) { r = fn_sha1(f, pc, spsr); emul_count[1]++; return r; }
+    if (el0 && w == 0xa5e6) { r = fn_crc32(f, pc, spsr); emul_count[1]++; return r; }
     if (el0 && (w == 0xa5e1 || w == 0xa5e2)) { fn_jumped = 0; r = fn_aes(f, w, pc, spsr); emul_count[1]++; return r; }
     if (top == 0xd5) r = sysreg(f, w, el0);
     else if ((w & 0x3b000000) == 0x38000000 || (w & 0x3f000000) == 0x08000000 || (w & 0x3f000000) == 0x19000000) { r = atomics(f, w, el0, pc, spsr); emul_count[el0 ? 0 : 2]++; if (el0) count_hot(pc, w); if (r == 1 && el0) tramp_patch(pc, w); }
     else if (((top & 0x7f) == 0x1e || (top & 0x7f) == 0x1f) && (w >> 22 & 3) == 3) r = fp16(f, w, 0);
     else if ((top & 0x9f) == 0x0e && ((w & 0x9f60c400) == 0x0e400400 || (w & 0x9f7e0c00) == 0x0e780800) && (r = fp16(f, w, 1))) ;
-    else if (top == 0x4e || top == 0x5e || top == 0xce || top == 0x0e || top == 0x2e || top == 0x6e) { if (el0 && (top == 0x5e || top == 0xce)) patch_page(pc, f); if (el0 && (w & 0xffff0c00) == 0x4e280800) { cc_getters(pc, f); static u32 t; if (!(t++ & 63)) patch_page(pc, f); } r = crypto(w); emul_count[el0 ? 1 : 3]++; if (el0) count_hot(pc, w); }
+    else if (top == 0x4e || top == 0x5e || top == 0xce || top == 0x0e || top == 0x2e || top == 0x6e) { if (el0 && (top == 0x5e || top == 0xce || (w & 0xbf20fc00) == 0x0e20e000)) patch_page(pc, f); if (el0 && (w & 0xffff0c00) == 0x4e280800) { cc_getters(pc, f); static u32 t; if (!(t++ & 63)) patch_page(pc, f); } r = crypto(w); emul_count[el0 ? 1 : 3]++; if (el0) count_hot(pc, w); }
     if (r == 1 && el0) WR(elr_el1, pc + 4);
     return r;
 }

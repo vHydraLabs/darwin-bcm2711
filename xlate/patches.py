@@ -39,6 +39,12 @@ PATCHES = [
     (0xFFFFFE0007333A24, 0x00454400, (0x00454464,), "virtio keyboard: KEY_102ND -> ISO key (0x64)"),
     (0xFFFFFE0007333A30, 0x00000054, (0x00004654,), "virtio keyboard: KEY_SYSRQ -> print screen (0x46)"),
     (0xFFFFFE0007333A3C, 0x7F000049, (0x7F004C49,), "virtio keyboard: KEY_DELETE -> forward delete (0x4c)"),
+    # Each exception from user mode read SCTLR_EL1 to turn on the pointer-authentication keys (EnIA, EnIB, EnDA, EnDB) if
+    # they were off. The read is a stop in the monitor (it keeps macOS's view of SCTLR), some 5000 a second; the A72 has
+    # no pointer authentication, so those bits do nothing here. Each of the four vectors now jumps past it (x0 is
+    # overwritten right after, by mrs x0, tpidr_el1).
+    *[(va, 0xD5381000, (0x14000009,), "EL0 vector: skip enabling pointer authentication keys")
+      for va in (0xFFFFFE0007D803E8, 0xFFFFFE0007D805C0, 0xFFFFFE0007D8079C, 0xFFFFFE0007D80978)],
 ]
 
 # Whole functions replaced by one that needs no crypto extension: (function, replacement, note).
