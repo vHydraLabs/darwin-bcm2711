@@ -93,6 +93,20 @@ static u32 one_to_one(u32 w) {
     if ((w & 0xffffffe0) == 0xd53be0a0) return 0xd53be020 | (w & 31);
     return 0;
 }
+/* LDRAA/LDRAB -> LDR with the same offset, when it fits (else 0: emulated each time). Only for the instruction that
+   trapped, never a whole page: a page of code can also hold constants, and 1 in 2048 random words looks like LDRAA. */
+static u32 ldraa_to_ldr(u32 w) {
+    if ((w & 0xff200400) != 0xf8200400) return 0;
+    s32 off = (s32)(sext((w >> 22 & 1) << 9 | (w >> 12 & 0x1ff), 10) << 3); u32 rnt = w & 0x3ff;
+    if (w >> 11 & 1) return off >= -256 && off < 256 ? 0xf8400c00 | ((u32)off & 0x1ff) << 12 | rnt : 0;   /* pre-index */
+    if (off >= 0) return 0xf9400000 | (u32)(off >> 3) << 10 | rnt;                                      /* unsigned offset */
+    return off >= -256 ? 0xf8400000 | ((u32)off & 0x1ff) << 12 | rnt : 0;                              /* LDUR */
+}
+static int patch_word(u64 pc, u32 from, u32 to) {
+    u32 fsc; u64 pa = guest_va(pc, 0, 0, &fsc); if (!pa) return 0;
+    volatile u32 *p = (volatile u32 *)pa; if (*p != from) return 0;
+    *p = to; __asm__ volatile("dc cvau, %0\ndsb ish\nic ivau, %0\ndsb ish\nisb" ::"r"(pa)); __asm__ volatile("ic ialluis\ndsb ish\nisb"); return 1;
+}
 /* ---- changes to Apple's user code, made on the page in memory after its signature was checked ----
    Each entry finds its place by the offset in the page and by the old words, so another build is left alone. A page is
    changed when it first traps; if that is the return of the very function being changed (ret), its result is corrected too. */
@@ -139,6 +153,13 @@ static const struct { u32 at, n; u32 from[8], to[8]; const char *what; u32 ret; 
     {0xe24, 8, {0x90379560, 0x911fe000, 0xd65f03c0, 0x90379560, 0x91208000, 0xd65f03c0, 0xd503237f, 0xd10103ff}, {0x90379560, 0x910f2000, 0xd65f03c0, 0x90379560, 0x91208000, 0xd65f03c0, 0xd503237f, 0xd10103ff}, "corecrypto: AES CBC encryption: Gladman", 0, 0, 0},
     {0xe30, 8, {0x90379560, 0x91208000, 0xd65f03c0, 0xd503237f, 0xd10103ff, 0xa90157f6, 0xa9024ff4, 0xa9037bfd}, {0x90379560, 0x91114000, 0xd65f03c0, 0xd503237f, 0xd10103ff, 0xa90157f6, 0xa9024ff4, 0xa9037bfd}, "corecrypto: AES CBC decryption: Gladman", 0, 0, 0},
     {0x4dc, 8, {0xb0379540, 0x9115c000, 0xd65f03c0, 0xb0379540, 0x9111c000, 0xd65f03c0, 0xa9402029, 0xd37ff908}, {0xb0379540, 0x911ce000, 0xd65f03c0, 0xb0379540, 0x9111c000, 0xd65f03c0, 0xa9402029, 0xd37ff908}, "corecrypto: AES ECB decryption: LibTomCrypt", 0, 0, 0},
+    /* The rest of corecrypto's hardware AES (CTR, GCM, the random number generator) goes through these two functions,
+       which the monitor would otherwise stop at for every AES instruction. Their first word becomes a mark that the
+       monitor runs as the whole function (fn_aes below): one stop per call. */
+    {0xb40, 8, {0xd503245f, 0xb940f004, 0x71001021, 0x3ce46805, 0x5400036b, 0x3dc00004, 0xd2800205, 0x4cdf2840},
+               {0x0000a5e1, 0xb940f004, 0x71001021, 0x3ce46805, 0x5400036b, 0x3dc00004, 0xd2800205, 0x4cdf2840}, "corecrypto: AccelerateCrypto_ecb_AES_encrypt in the monitor", 0, 0, 0},
+    {0xdd0, 8, {0xd503245f, 0x52801c03, 0x3dc00000, 0x90000002, 0x91328042, 0x3dc00406, 0xb900f023, 0x6f00e402},
+               {0x0000a5e2, 0x52801c03, 0x3dc00000, 0x90000002, 0x91328042, 0x3dc00406, 0xb900f023, 0x6f00e402}, "corecrypto: ccaes_arm_encrypt_key256 in the monitor", 0, 0, 0},
 };
 static int user_patches(volatile u32 *p, u32 pc, u64 *x0) {
     int done = 0;
@@ -483,6 +504,57 @@ static int sysreg(Frame *f, u32 w, int el0) {
     return 1;
 }
 
+/* ---- whole corecrypto functions, for the marks put in by upatch[] ----
+   Round keys are kept as ARMv8 AES keeps them: 16 bytes per round in the standard byte order, and at 0xf0 the offset
+   of the last round key (16 x rounds). */
+static int gmem(Frame *f, u64 va, u8 *buf, u32 n, int wr, u64 pc, u64 spsr) {        /* guest user memory, any alignment */
+    while (n) {
+        int ab = 0; u8 *p = ptr(f, va, wr, 1, pc, spsr, &ab); if (ab || !p) return 0;
+        u32 k = 4096 - (va & 4095); if (k > n) k = n;
+        for (u32 i = 0; i < k; i++) { if (wr) p[i] = buf[i]; else buf[i] = p[i]; }
+        va += k; buf += k; n -= k;
+    }
+    return 1;
+}
+static void aes_round(u8 *st, const u8 *k, int mix) {      /* AESE (and AESMC) */
+    u8 t[16];
+    for (int i = 0; i < 16; i++) st[i] ^= k[i];
+    for (int i = 0; i < 16; i++) t[i] = sbox[st[(i + 4 * (i & 3)) & 15]];
+    if (!mix) { for (int i = 0; i < 16; i++) st[i] = t[i]; return; }
+    for (int c = 0; c < 16; c += 4) {
+        u8 a0 = t[c], a1 = t[c + 1], a2 = t[c + 2], a3 = t[c + 3], x = a0 ^ a1 ^ a2 ^ a3;
+        st[c] = a0 ^ x ^ xt(a0 ^ a1); st[c + 1] = a1 ^ x ^ xt(a1 ^ a2); st[c + 2] = a2 ^ x ^ xt(a2 ^ a3); st[c + 3] = a3 ^ x ^ xt(a3 ^ a0);
+    }
+}
+static int fn_jumped;
+static int fn_aes(Frame *f, u32 w, u64 pc, u64 spsr) {
+    if (!ready) aes_init();
+    if (w == 0xa5e1) {                                     /* AccelerateCrypto_ecb_AES_encrypt(ctx, nblocks, in, out) -> 0 */
+        u8 rk[256]; u32 last; u64 in = f->x[2], out = f->x[3]; u32 n = (u32)f->x[1];
+        if (!gmem(f, f->x[0] + 0xf0, (u8 *)&last, 4, 0, pc, spsr)) return 2;
+        if (last < 160 || last > 224 || last & 15) return 0;
+        if (!gmem(f, f->x[0], rk, last + 16, 0, pc, spsr)) return 2;
+        for (u32 b = 0; b < n; b++, in += 16, out += 16) {
+            u8 st[16]; if (!gmem(f, in, st, 16, 0, pc, spsr)) return 2;
+            for (u32 r = 0; r + 16 < last; r += 16) aes_round(st, rk + r, 1);
+            aes_round(st, rk + last - 16, 0); for (int i = 0; i < 16; i++) st[i] ^= rk[last + i];
+            if (!gmem(f, out, st, 16, 1, pc, spsr)) return 2;
+        }
+        f->x[0] = 0;
+    } else {                                               /* ccaes_arm_encrypt_key256(key, ctx) */
+        u8 k[240]; static const u8 rcon[8] = {1, 2, 4, 8, 16, 32, 64, 128}; u32 last = 0xe0;
+        if (!gmem(f, f->x[0], k, 32, 0, pc, spsr)) return 2;
+        for (u32 i = 8; i < 60; i++) {
+            u8 t[4]; for (int j = 0; j < 4; j++) t[j] = k[4 * (i - 1) + j];
+            if (i % 8 == 0) { u8 a = t[0]; t[0] = sbox[t[1]] ^ rcon[i / 8 - 1]; t[1] = sbox[t[2]]; t[2] = sbox[t[3]]; t[3] = sbox[a]; }
+            else if (i % 8 == 4) for (int j = 0; j < 4; j++) t[j] = sbox[t[j]];
+            for (int j = 0; j < 4; j++) k[4 * i + j] = k[4 * (i - 8) + j] ^ t[j];
+        }
+        if (!gmem(f, f->x[1], k, 240, 1, pc, spsr) || !gmem(f, f->x[1] + 0xf0, (u8 *)&last, 4, 1, pc, spsr)) return 2;
+    }
+    WR(elr_el1, f->x[30]); fn_jumped = 1; return 1;         /* back to the caller */
+}
+
 u64 emul_count[4];   /* user atomics, user crypto, kernel atomics, kernel crypto */
 /* Where the traps come from: the busiest instruction words, kept roughly (a small table, the smallest count is replaced). */
 static struct { u64 pc; u32 w, n; } hot[32];
@@ -501,11 +573,13 @@ void emul_hot_report(void) {
 int emulate(Frame *f, u32 w, int el0, u64 pc, u64 spsr) {
     int r = 0; u32 top = w >> 24;
     if (el0 && one_to_one(w) && rewrite_page(pc, f)) return 1; /* run the rewritten page */
+    if (el0) { u32 l = ldraa_to_ldr(w); if (l && patch_word(pc, w, l)) return 1; }   /* elr stays at pc: it runs again as LDR */
+    if (el0 && (w == 0xa5e1 || w == 0xa5e2)) { fn_jumped = 0; r = fn_aes(f, w, pc, spsr); emul_count[1]++; return r; }
     if (top == 0xd5) r = sysreg(f, w, el0);
     else if ((w & 0x3b000000) == 0x38000000 || (w & 0x3f000000) == 0x08000000 || (w & 0x3f000000) == 0x19000000) { r = atomics(f, w, el0, pc, spsr); emul_count[el0 ? 0 : 2]++; if (el0) count_hot(pc, w); if (r == 1 && el0) tramp_patch(pc, w); }
     else if (((top & 0x7f) == 0x1e || (top & 0x7f) == 0x1f) && (w >> 22 & 3) == 3) r = fp16(f, w, 0);
     else if ((top & 0x9f) == 0x0e && ((w & 0x9f60c400) == 0x0e400400 || (w & 0x9f7e0c00) == 0x0e780800) && (r = fp16(f, w, 1))) ;
-    else if (top == 0x4e || top == 0x5e || top == 0xce || top == 0x0e || top == 0x2e || top == 0x6e) { if (el0 && (top == 0x5e || top == 0xce)) patch_page(pc, f); if (el0 && (w & 0xffff0c00) == 0x4e280800) cc_getters(pc, f); r = crypto(w); emul_count[el0 ? 1 : 3]++; if (el0) count_hot(pc, w); }
+    else if (top == 0x4e || top == 0x5e || top == 0xce || top == 0x0e || top == 0x2e || top == 0x6e) { if (el0 && (top == 0x5e || top == 0xce)) patch_page(pc, f); if (el0 && (w & 0xffff0c00) == 0x4e280800) { cc_getters(pc, f); static u32 t; if (!(t++ & 63)) patch_page(pc, f); } r = crypto(w); emul_count[el0 ? 1 : 3]++; if (el0) count_hot(pc, w); }
     if (r == 1 && el0) WR(elr_el1, pc + 4);
     return r;
 }
