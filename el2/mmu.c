@@ -121,6 +121,18 @@ static int stub_va(u64 va, Walk *w) {
     return 1;
 }
 
+/* The guest's level-3 table (16 KiB granule) that maps va, and the table attributes above it; 0 if a block or a fault
+ * comes first. install() reads its neighbours from there instead of walking the tables again for each of them. */
+static volatile u64 *l3_table(u64 ttbr, u64 va, u64 *tattr) {
+    u64 t = ttbr & 0xfffffffffffeULL & ~0x3fffULL; *tattr = 0;
+    for (u32 l = 1; l < 3; l++) {
+        if (!guest_ram(t)) return 0;
+        u64 d = *(volatile u64 *)(t + ((va & VA47) >> (14 + 11 * (3 - l)) & 2047) * 8);
+        if ((d & 3) != 3) return 0;
+        *tattr |= d; t = d & OA48 & ~0x3fffULL;
+    }
+    return guest_ram(t) ? (volatile u64 *)t : 0;
+}
 static void lookup_guest(Space *s, u64 va, Walk *w) {
     if (KERNEL(s) && stub_va(va, w)) return;
     walk(s == &kspace ? g_ttbr1 : s->ttbr, s->tg16, va, w);
@@ -211,6 +223,16 @@ static int clean_code(u64 e, u64 len) {
     return 1;
 }
 static void drop_icache(void) { __asm__ volatile("dsb ish\nic ialluis\ndsb ish\nisb"); }
+/* One page: clean it to the point of unification and invalidate only its own instruction cache lines, which leaves
+ * every other core's cached code alone (ic ialluis makes all of them fetch everything again). */
+static int clean_page(u64 e) {
+    u64 pa = e & OA48;
+    if ((e >> 53 & 3) == 3 || !guest_ram(pa)) return 0;
+    for (u64 a = pa; a < pa + PAGE; a += 64) __asm__ volatile("dc cvau, %0" ::"r"(a));
+    __asm__ volatile("dsb ish");
+    for (u64 a = pa; a < pa + PAGE; a += 64) __asm__ volatile("ic ivau, %0" ::"r"(a));
+    return 1;
+}
 
 static void install(Space *s, u64 va, Walk *w) {
     va &= VA47;
@@ -228,19 +250,30 @@ static void install(Space *s, u64 va, Walk *w) {
         } else if (shadow_slot(s, va, 3, 1)) {
             /* Copy every valid neighbour in this 2 MiB: a TLB may load entries ahead of use. */
             u64 *t = (u64 *)((u64)shadow_slot(s, va, 3, 0) & ~0xfffULL), base = va & ~0x1fffffULL, hi = KERNEL(s) ? ~VA47 : 0; int code = 0;
+            /* New code pages are only installed next to the page that faulted: each costs a cache clean of its own. */
+            u64 near = va & ~0x3fffULL, tat; volatile u64 *l3 = 0;
+            if (s->tg16 && !(KERNEL(s) && (hi | base) + 0x200000 > STUB_VA && (hi | base) < STUB_VA + STUB_SIZE))
+                l3 = l3_table(s == &kspace ? g_ttbr1 : s->ttbr, hi | base, &tat);
             for (u64 o = 0; o < 0x200000;) {
-                Walk n; lookup_guest(s, hi | base | o, &n);
+                Walk n;
+                if (l3) {
+                    u64 d = l3[((hi | base | o) & VA47) >> 14 & 2047];
+                    n.fault = (d & 3) != 3 || !(d & D_AF); n.desc = d; n.size = 0x4000; n.pa = d & OA48 & ~0x3fffULL; n.tattr = tat; n.level = 3;
+                } else lookup_guest(s, hi | base | o, &n);
                 u64 step = s->tg16 ? 0x4000 : 0x1000;
                 for (u64 k = 0; k < step; k += PAGE) {
                     u64 v, tp = tramp_at(s, base + o + k);
                     if (tp) v = tp | TRAMP_DESC;
                     else if (!n.fault && n.size <= 0x4000) v = (n.pa + ((o + k) & (n.size - 1))) | leaf_bits(&n) | 3;
                     else continue;
-                    if (t[(o + k) >> 12] != v) { if (clean_code(v, PAGE)) code = 1; DSB(); t[(o + k) >> 12] = v; }
+                    if (t[(o + k) >> 12] != v) {
+                        if ((v >> 53 & 3) != 3 && ((base + o) & ~0x3fffULL) != near && !tp) { t[(o + k) >> 12] = poison_entry(!s->priv, 3); continue; }
+                        if (clean_page(v)) code = 1; DSB(); t[(o + k) >> 12] = v;
+                    }
                 }
                 o += step;
             }
-            if (code) drop_icache();
+            if (code) { if ((RD(ctr_el0) >> 14 & 3) == 3) __asm__ volatile("dsb ish\nisb"); else drop_icache(); }   /* PIPT: lines by address are enough */
             DSB(); return;
         }
         flush_everything(); /* pool exhausted: start over, as a TLB would */

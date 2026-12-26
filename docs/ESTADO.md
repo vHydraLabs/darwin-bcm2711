@@ -72,3 +72,19 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
   cambia páginas de código para el A72 y macOS, al revisarlas otra vez, las da por corruptas. `cs_invalid_page` ahora
   deja usar la página y no mata a nadie (parche de kernel en `xlate/patches.py`).
 - En la Pi, lo que más para en el monitor es PMULL (GCM, cifrado): unos 36 millones de veces. Próximo a arreglar.
+
+## 26/12 (noche): logo con barra en la Pi, sin rayas
+
+- En la Pi se ve el logo de Apple con la barra de carga, limpio: el arreglo de las rayas funcionó.
+- Si el monitor está en la salida HDMI 1, solo se ve el cuadro de colores de la Pi: la imagen sale por la HDMI 0
+  (la que está al lado de la entrada de corriente).
+- El LOG.TXT ahora dice cada minuto cuántas imágenes llegan a la pantalla (`dsp: last minute`) y, cada 2 minutos, en
+  qué se va el tiempo (`[mon] time`): código de usuario, kernel, esperando, y lo que cuesta cada motivo de parada en el
+  monitor (`[mon] monitor`), con las páginas de código más ocupadas.
+- En QEMU, lo que más tiempo se comía eran los fallos de página de las tablas en sombra (más de la mitad del tiempo
+  de los 4 núcleos en algunos tramos). Cada fallo ahora lee de una vez la tabla de macOS de esos 2 MiB en lugar de
+  recorrerla 128 veces, solo limpia la caché de las páginas de código que se van a usar, y solo invalida esas líneas
+  de la caché de instrucciones (antes la de todos los núcleos entera). Cada fallo cuesta casi 3 veces menos.
+- Disco: los pedazos seguidos de un mismo pedido van al pendrive en un solo comando USB (hasta 64 KiB).
+- LDRAA se cambia por LDR la primera vez que para, y AES-ECB y la preparación de claves AES-256 de corecrypto se hacen
+  enteras en el monitor (una parada por llamada en lugar de 28 por bloque).

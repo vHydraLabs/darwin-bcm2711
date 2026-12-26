@@ -379,7 +379,7 @@ int usb_save(const u8 *log, u32 len) {
     disk = 0; LOG("[usb] could not save the log: "); LOG(step); LOG("\n"); return 0;
 }
 /* The second partition, as macOS's disk. */
-static void copy64(u64 d, u64 s, u32 n) {                                    /* n: a multiple of 64 */
+void copy64(u64 d, u64 s, u32 n) {                                    /* n: a multiple of 64 */
     u64 a, b, c, e; for (; n; n -= 32) __asm__ volatile("ldp %2, %3, [%1], #16\nldp %4, %5, [%1], #16\nstp %2, %3, [%0], #16\nstp %4, %5, [%0], #16" : "+r"(d), "+r"(s), "=&r"(a), "=&r"(b), "=&r"(c), "=&r"(e)::"memory");
 }
 u64 usb_disk(void) { if (!disk && !(bridge() && usb_start(WINDOW))) { LOG("[usb] no disk: "); LOG(step); LOG("\n"); return 0; } return p2 ? p2n : 0; }
@@ -395,5 +395,9 @@ int usb_rw(int write, u64 sector, u64 pa, u32 n) {
     }
     return 1;
 }
+/* For vdisk.c, which gathers the pieces of one request: up to 64 KiB through the transfer buffer in one command. On any
+ * error it returns 0 and the caller takes the slow path, which also reconnects. */
+u8 *usb_buf(void) { return big; }
+int usb_rw_buf(int write, u64 sector, u32 n) { return p2 && disk && n && n <= 128 && sector + n <= p2n && rw(disk, write, p2 + sector, big, n); }
 int usb_flush(void) { static const u8 sync[10] = {0x35}; return disk && scsi(disk, sync, 10, 1, 0, 0) != -1; }
 #endif

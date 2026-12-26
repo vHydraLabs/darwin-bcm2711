@@ -61,8 +61,33 @@ void vq_used(Vq *q, u32 head, u32 len) {
     __asm__ volatile("dmb ish"); us[1]++;
 }
 
+/* The data pieces of one request are consecutive sectors: up to 64 KiB of them go to the stick as one command. */
+#define SG 16
+static struct { u64 a; u32 len; } sg[SG]; static u32 nsg, sgbytes, sgwr; static u64 sgsec, merged;
+static int sg_flush(void) {
+    if (!nsg) return 1;
+    u32 n = nsg; nsg = 0; u8 *b = usb_buf(); int ok = 0;
+    if (b && n > 1) {
+        u32 at = 0;
+        if (sgwr) for (u32 i = 0; i < n; i++) { copy64((u64)b + at, sg[i].a, sg[i].len); at += sg[i].len; }
+        ok = usb_rw_buf(sgwr, sgsec, sgbytes / 512);
+        if (ok && !sgwr) { at = 0; for (u32 i = 0; i < n; i++) { copy64(sg[i].a, (u64)b + at, sg[i].len); at += sg[i].len; } }
+        if (ok) merged += n - 1;
+    }
+    if (!ok) { u64 sec = sgsec; ok = 1; for (u32 i = 0; i < n && ok; i++) { ok = usb_rw(sgwr, sec, sg[i].a, sg[i].len / 512); sec += sg[i].len / 512; } }
+    return ok;
+}
+static int sg_add(int wr, u64 sector, u64 a, u32 len) {                    /* 0: failed (an earlier piece, or this one) */
+    int ok = 1;
+    if (nsg && (nsg == SG || (u32)wr != sgwr || sector != sgsec + sgbytes / 512 || sgbytes + len > 0x10000)) ok = sg_flush();
+    if (len > 0x10000 || (len & 63) || (a & 63)) { int r = sg_flush() && ok; return usb_rw(wr, sector, a, len / 512) && r; }
+    if (!nsg) { sgsec = sector; sgbytes = 0; sgwr = wr; }
+    sg[nsg].a = a; sg[nsg].len = len; nsg++; sgbytes += len;
+    return ok;
+}
 static u32 request(Vq *q, u32 head) {                                       /* a disk request; returns bytes written to memory */
     u64 table = q->desc, sector = 0; u32 i = head, n = 0, type = ~0u, size = q->size, out = 0; u8 status = 0;
+    nsg = 0;
     for (u32 left = 1024; left; left--) {
         if (i >= size || !vq_ram(table + 16 * i, 16)) return out;
         Desc d = ((Desc *)table)[i];
@@ -70,10 +95,10 @@ static u32 request(Vq *q, u32 head) {                                       /* a
         if (!vq_ram(d.addr, d.len)) return out;
         int last = !(d.flags & 1);
         if (n++ == 0) { if (d.len < 16) return out; type = *(u32 *)d.addr; sector = *(u64 *)(d.addr + 8); }
-        else if (last) { if (!(d.flags & 2) || !d.len) return out; *(u8 *)(d.addr + d.len - 1) = status; return out + 1; }
+        else if (last) { if (!sg_flush() && !status) status = 1; if (!(d.flags & 2) || !d.len) return out; *(u8 *)(d.addr + d.len - 1) = status; return out + 1; }
         else if (type <= 1) {
             u32 s = d.len / 512; int wr = type == 1;
-            if (status || d.len & 511 || wr == !!(d.flags & 2) || sector > sectors || s > sectors - sector || !usb_rw(wr, sector, d.addr, s)) { status = 1; if (failed++ < 20) { LOG("[mon] disk error"); logkv("write", wr); logkv("sector", sector); logkv("n", s); LOG("\n"); } }
+            if (status || d.len & 511 || wr == !!(d.flags & 2) || sector > sectors || s > sectors - sector || !sg_add(wr, sector, d.addr, d.len)) { status = 1; if (failed++ < 20) { LOG("[mon] disk error"); logkv("write", wr); logkv("sector", sector); logkv("n", s); LOG("\n"); } }
             else if (wr) writes += s; else { reads += s; out += d.len; }
             sector += s;
         } else if (type == 8 && d.flags & 2) { static const char id[20] = "malum-pi4"; for (u32 k = 0; k < d.len && k < 20; k++) ((u8 *)d.addr)[k] = id[k]; out += d.len; }
@@ -173,7 +198,7 @@ void vdisk_tick(void) {
     else if (q->last && again < 3) { again++; if (!(*(volatile u16 *)q->avail & 1)) send(&vd[VD_DISK], q->vec); }
     vinput_tick();
 }
-void vdisk_status(void) { if (vd[VD_DISK].on) { logkv("disk read", reads); logkv("written", writes); logkv("errors", failed); } }
+void vdisk_status(void) { if (vd[VD_DISK].on) { logkv("disk read", reads); logkv("written", writes); logkv("errors", failed); logkv("merged", merged); } }
 /* What a stuck disk looks like: seen, answered and used positions, and where its interrupt is. */
 void vdisk_debug(void) {
     Vdev *d = &vd[VD_DISK]; Vq *q = &d->q[0]; if (!d->on) return;

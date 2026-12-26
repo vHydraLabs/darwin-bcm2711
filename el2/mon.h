@@ -18,7 +18,7 @@ void lock(void); void unlock(void); void io_lock(void); void io_unlock(void); in
 extern u64 fb_base, fb_size, build_epoch; extern u32 fb_w, fb_h, fb_pitch; void board_early(void); void con_show(int on); void con_start(void); void con_putc(u8 c); int board_unpack(void); int board_xhci_firmware(void);
 int usb_save(const u8 *log, u32 len);
 /* usb.c, vdisk.c */
-u64 usb_disk(void); int usb_rw(int write, u64 sector, u64 pa, u32 n); int usb_flush(void);
+u64 usb_disk(void); int usb_rw(int write, u64 sector, u64 pa, u32 n); int usb_flush(void); u8 *usb_buf(void); void copy64(u64 d, u64 s, u32 n); int usb_rw_buf(int write, u64 sector, u32 n);
 void vdisk_init(void); int vdisk_mmio(u64 ipa, int wr, u32 bytes, u64 *v); void vdisk_status(void); void vdisk_debug(void);
 void vdisk_tick(void);
 /* usb.c and vinput.c: USB keyboards and mice, as macOS's virtio ones */
@@ -31,6 +31,7 @@ void mmu_init_cpu(u32 cpu); u64 mmu_sysreg_read(u32 reg); void mmu_sysreg_write(
 enum { R_SCTLR, R_TTBR0, R_TTBR1, R_TCR };
 int mmu_abort(Frame *f, u64 esr, u64 va); void mmu_tlbi(u32 op1, u32 crm, u32 op2, u64 arg);
 /* guest VA -> PA with the rights of `el0`; returns 0 and a DFSC in *fsc on failure */
+void prof_exit(u32 why, u64 t0); void prof_sample(Frame *f); void prof_report(u64 ticks);
 u64 guest_va(u64 va, int write, int el0, u32 *fsc); u64 mmu_at(u64 va, u32 op2);
 void mmu_forget(u64 va); void mmu_refetch(u64 pa); u64 mmu_alloc_page(void);
 void inject_abort(Frame *f, u32 ec_low, u32 iss, u64 far, u64 pc, u64 spsr);

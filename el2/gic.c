@@ -30,12 +30,12 @@ void gic_init_cpu(u32 c) {
     }
     MMIO(GICD + 0x80) = ~0u;
     for (u32 i = 0; i < 32; i += 4) MMIO(GICD + 0x400 + i) = 0xa0a0a0a0;
-    MMIO(GICD + 0x180) = 0xffff0000 & ~(1u << TIMER); MMIO(GICD + 0x100) = 0xffff | 1u << TIMER | (c ? 0 : 1u << HEART);   /* the timer: each core's own */
+    MMIO(GICD + 0x180) = 0xffff0000 & ~(1u << TIMER); MMIO(GICD + 0x100) = 0xffff | 1u << TIMER | 1u << HEART;   /* the timer: each core's own */
     MMIO(GICC + 4) = 0xff; MMIO(GICC + 8) = 0;
     MMIO(GICC) = 7 | 3 << 9;           /* both groups (the view decides which exist), AckCtl, split EOI/deactivate */
     vc[c].head = vc[c].tail = vc[c].active = vc[c].fiq = vc[c].fiq_active = 0;
     WR(cnthctl_el2, 3); WR(cntvoff_el2, 0);
-    if (!c) { WR(cnthp_tval_el2, RD(cntfrq_el0) / 100); WR(cnthp_ctl_el2, 1); }
+    WR(cnthp_tval_el2, RD(cntfrq_el0) / 100); WR(cnthp_ctl_el2, 1);            /* every core: prof.c samples on it */
 }
 void gic_irq(Frame *f) {
     u32 c = cpuid(); int beat = 0;
@@ -49,6 +49,7 @@ void gic_irq(Frame *f) {
     }
     update(c);
     if (!beat) return;
+    prof_sample(f); if (c) return;
     static u32 beats; if (io_trylock()) { usb_poll(); io_unlock(); }   /* keyboards and mice; busy: the disk's own wait takes their reports */
     if (++beats % 100) return;
     io_lock(); vdisk_tick(); io_unlock(); board_tick(f);                    /* once a second */

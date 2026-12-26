@@ -41,7 +41,7 @@ static void dump(Frame *f, const char *why) {
 volatile u32 probing;                                            /* 1: skip a faulting access in EL2, 2: it faulted */
 void handle_fatal(Frame *f) { if (probing) { probing = 2; f->elr += 4; return; } dump(f, "fault in EL2"); board_halt(); }
 void handle_serror(Frame *f) { dump(f, "SError"); }
-void handle_irq(Frame *f) { gic_irq(f); }
+void handle_irq(Frame *f) { u64 t0 = RD(cntpct_el0); gic_irq(f); prof_exit(10, t0); }
 
 static void hypercall(Frame *f) {
     u64 fn = f->x[0], r = ~0ULL;
@@ -143,7 +143,17 @@ static void stage2_abort(Frame *f, u64 esr) {
     inject_abort(f, esr >> 26 & ~1ull, 0x10, far, f->elr, f->spsr);
 }
 
-void handle_sync(Frame *f) {
+static u32 why_of(u64 esr, Frame *f) {                     /* prof.c's reasons */
+    u32 ec = esr >> 26 & 63, imm = esr & 0xffff;
+    if (ec == 0x16) return imm == 0 ? 0 : imm == 0x800 ? 1 : imm == 0x801 ? 3 : 2;
+    if (ec == 0x17) return 0;
+    if (ec == 0x18) { u32 op0 = esr >> 20 & 3, n = esr >> 10 & 15, m = esr >> 1 & 15; return op0 == 1 && n == 8 ? 5 : op0 == 3 && (n == 12 || (n == 4 && m == 6)) ? 4 : 6; }
+    u64 ipa = (RD(hpfar_el2) >> 4 << 12); (void)f;
+    return ipa >= 0x800000000ULL ? 7 : ipa >= ECAM_PA && ipa < ECAM_PA + 0x20000000 ? 8 : 9;
+}
+static void handle_sync2(Frame *f);
+void handle_sync(Frame *f) { u64 t0 = RD(cntpct_el0), esr = RD(esr_el2); u32 why = why_of(esr, f); handle_sync2(f); prof_exit(why, t0); }
+static void handle_sync2(Frame *f) {
     u64 esr = RD(esr_el2); u32 ec = esr >> 26 & 63, imm = esr & 0xffff;
     switch (ec) {
     case 0x16:

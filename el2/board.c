@@ -277,9 +277,9 @@ void board_tick(Frame *f) {
         quiet_said = 1; return;
     }
     /* Every 2 minutes: how much still traps, and where (the log on the stick says what to speed up next). */
-    { static u64 rep; u64 t = RD(cntpct_el0); if (!rep) rep = t;
+    { static u64 rep, prof0; u64 t = RD(cntpct_el0); if (!rep) rep = prof0 = t;
       if (t - rep > 120 * hz) { rep = t; extern u64 emul_count[4]; extern void emul_hot_report(void);
-        LOG("\n[mon] traps"); logkv("user-atomics", emul_count[0]); logkv("user-crypto", emul_count[1]); emul_hot_report(); LOG("\n"); } }
+        LOG("\n[mon] traps"); logkv("user-atomics", emul_count[0]); logkv("user-crypto", emul_count[1]); emul_hot_report(); prof_report(t - prof0); prof0 = t; LOG("\n"); } }
     /* macOS prints and never goes quiet, or it just did: keep the file on the stick current. */
     static u64 last; u64 now = RD(cntpct_el0); if (!last) last = now;
     if (tries < 3 && loglen > saved + 64 && (idle > 12 * hz || now - last > 60 * hz)) { save(quiet_said); last = RD(cntpct_el0); }
