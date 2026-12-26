@@ -73,6 +73,10 @@ personalizada». También sirve `sudo dd if=build/malum-pi4-completo.img of=/dev
 para saber cuál es N), pero un error en N borra otro disco: el comando sin `--imagen` lo comprueba por vos.
 
 Los archivos de Apple descifrados quedan en `downloads/sistema` (18 GB), para no descargarlos de nuevo la próxima vez.
+
+**Actualizar un pendrive ya armado** (cuando cambia el monitor, el kernel o el driver de pantalla, no macOS): conectalo
+al Mac (tocá «Ignorar» si dice que no puede leer un disco) y corré `bash build.sh --actualizar`. Arma los archivos de
+arranque nuevos, los copia en el volumen MALUMPI4 y expulsa el pendrive. Tarda menos de un minuto y no borra nada.
 Para liberar el espacio: `rm -rf downloads/sistema`. No compartas el pendrive grabado ni la imagen: tienen archivos de Apple.
 
 ## Qué deberías ver

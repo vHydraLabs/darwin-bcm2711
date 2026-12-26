@@ -4,6 +4,7 @@
 #
 #   bash build.sh --completo           en un Mac: macOS completo en un pendrive de 32 GB o más (docs/GUIA.md)
 #   bash build.sh --completo --imagen  lo mismo, pero en build/malum-pi4-completo.img, para grabar con Raspberry Pi Imager
+#   bash build.sh --actualizar         en un Mac: pone el arranque nuevo en un pendrive ya armado (no borra macOS)
 set -e; cd "$(dirname "$0")"
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || { echo "Falta Python 3.9 o posterior. En un Mac: xcode-select --install"; exit 1; }
 PY=$(command -v python3)
@@ -68,8 +69,23 @@ EOF
     fi
 }
 
+# Un pendrive ya armado con --completo: solo cambian los archivos de arranque (monitor, kernel y driver de pantalla).
+# macOS, el usuario y lo que ya hizo el primer arranque quedan como están.
+actualizar() {
+    local D=downloads/sistema O=build/completo V=/Volumes/MALUMPI4
+    [ -f $D/merged.trustcache ] || { echo "Primero hace falta haber corrido una vez: bash build.sh --completo"; exit 1; }
+    [ -d $V ] || { echo "Conectá el pendrive de la Pi a este Mac (si dice que no puede leer un disco, tocá «Ignorar») y volvé a correr el comando."; exit 1; }
+    echo "Armando los archivos de arranque nuevos..."
+    "$PY" pack.py --kc downloads/kernel_raw.img --dt downloads/dt.bin --trustcache $D/merged.trustcache --firmware downloads \
+        --disk "$("$PY" tools/disk.py uuid)" --cpus 4 --cmdline "debug=0x14e serial=3 -v -noprogress keepsyms=1" --out $O --sd $O/arranque.img >/dev/null
+    cp $O/monitor.img $V/malum.img; cp $O/macos15.bin $V/macos15.bin; cp $O/config.txt $V/config.txt; sync
+    diskutil eject $V >/dev/null && echo "Listo: el pendrive tiene el arranque nuevo. Ya podés sacarlo y ponerlo en la Pi." \
+        || echo "Listo. Expulsá el pendrive desde el Finder antes de sacarlo."
+}
+
 python3 tools/fetch.py downloads
 if [ "$1" = --completo ]; then shift; completo "$@"; exit; fi
+if [ "$1" = --actualizar ]; then actualizar; exit; fi
 python3 pack.py --kc downloads/kernel_raw.img --dt downloads/dt.bin --ramdisk downloads/ramdisk.bin --trustcache downloads/ramdisk.trustcache \
     --firmware downloads --sd build/malum-pi4-sd.img "$@"
 echo; echo "Lista: $PWD/build/malum-pi4-sd.img"
