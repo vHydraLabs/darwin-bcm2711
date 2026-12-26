@@ -40,8 +40,9 @@ static void fb_init(void) {
     for (u32 i = 0; i < 8; i++) mb[i] = ask[i];
     u32 w = 0, h = 0; if (mbox()) { w = mb[5]; h = mb[6]; }
     disp_w = w; disp_h = h;
-    if (w < 1024 || h < 700) { w = 1280; h = 720; }                           /* no answer or VGA: the GPU scales it to the display */
-    if (w > 2048 || h > 1280) { w = 1920; h = 1080; }
+    /* macOS draws every frame with the CPU (no driver for the Pi's GPU): 1280x720 is 2.25 times fewer pixels than 1080p,
+     * and the GPU scales it up to whatever the display shows. */
+    (void)w; (void)h; w = 1280; h = 720;
     u32 req[] = {120, 0, 0x48003, 8, 0, w, h, 0x48004, 8, 0, w, h, 0x48005, 4, 0, 32, 0x48006, 4, 0, 0,
                  0x40001, 8, 0, 4096, 0, 0x40008, 4, 0, 0, 0};
     for (u32 i = 0; i < 30; i++) mb[i] = req[i];

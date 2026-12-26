@@ -102,3 +102,5 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
   En QEMU ya no queda ninguna sin lugar.
 - SHA1, AES-CTR y AES-CBC (cifrar) de corecrypto se hacen enteros en el monitor, una parada por llamada (o por cada
   1024 bloques). Las paradas por criptografía bajaron unas 22 veces.
+- La pantalla de macOS es ahora de 1280x720 también en la Pi, y la placa de video la agranda al monitor: macOS dibuja
+  cada cuadro con el procesador, y así son 2,25 veces menos píxeles que en 1920x1080.
