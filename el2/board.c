@@ -173,7 +173,13 @@ void board_status(void) {
         for (u32 i = 0; i < 8; i++) mb[i] = (k ? t : r)[i];
         drop_lines((u64)mb, 64); int ok = mbox(); __asm__ volatile("dc ivac, %0\ndsb sy" ::"r"(mb));
         if (!ok) continue;
-        if (!k) logkv("board", mb[5]);
+        if (!k) {
+            logkv("board", mb[5]);
+            u64 have = 256ULL << 20 << (mb[5] >> 20 & 7);                    /* new-style revision code: memory size */
+            if (mb[5] >> 23 & 1 && GUEST_PA + GUEST_SIZE > have) {
+                LOG("\n[mon] this build gives macOS more memory than this Pi has: build it with --ram-top 0x80000000\n"); board_halt();
+            }
+        }
         else { logkv("power", mb[5]); if (mb[5] & 0x10001) LOG(" UNDER-VOLTAGE: use a better power supply"); }
     }
     logkv("display", (u64)disp_w << 32 | disp_h); LOG("\n");

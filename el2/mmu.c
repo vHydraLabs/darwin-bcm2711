@@ -511,8 +511,9 @@ void mmu_init_cpu(u32 c) {
             el2_io[i] = io < 0xfc000000 ? 0 : io | 1 << 2 | 1ULL << 54 | 3 << 8 | D_AF | 1;
         }
         s2_io[(0xfe200000 - 0xc0000000) >> 21] = (u64)s2_uart | 3;
-        s2_l1[0] = (u64)s2_low | 3; s2_l1[1] = 0x40000000 | S2_NORMAL; s2_l1[3] = (u64)s2_io | 3;
-        el2_l1[1] = 0x40000000 | 1ULL << 54 | 3 << 8 | D_AF | 1;
+        _Static_assert(GUEST_PA == 0x40000000 && GUEST_PA + GUEST_SIZE <= 0xc0000000 && !(GUEST_SIZE & 0x3fffffff), "guest RAM: whole GiB up to 3 GiB");
+        s2_l1[0] = (u64)s2_low | 3; s2_l1[3] = (u64)s2_io | 3;
+        for (u64 g = GUEST_PA; g < GUEST_PA + GUEST_SIZE; g += 0x40000000) { s2_l1[g >> 30] = g | S2_NORMAL; el2_l1[g >> 30] = g | 1ULL << 54 | 3 << 8 | D_AF | 1; }
         el2_l1[24] = 0x600000000ULL | 1 << 2 | 1ULL << 54 | 3 << 8 | D_AF | 1;                        /* PCIe window, for usb.c */
         el2_l1[3] = (u64)el2_io | 3; el2_l1[0] = (u64)el2_low | 3;
     }

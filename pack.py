@@ -134,7 +134,7 @@ def main():
     A("--kc", type=Path, required=True); A("--dt", type=Path, required=True); A("--out", type=Path, default=HERE / "build")
     A("--disk", metavar="UUID", help="boot from this APFS volume, on the second partition of the USB stick, instead of the ramdisk")
     A("--ramdisk", type=Path); A("--trustcache", type=Path); A("--cpus", type=int, default=1)
-    A("--ram-top", type=lambda s: int(s, 0), default=0x80000000); A("--freq", type=int, default=54000000)
+    A("--ram-top", type=lambda s: int(s, 0), default=0xC0000000); A("--freq", type=int, default=54000000)   # 2 GB for macOS, for a 4 GB Pi (--ram-top 0x80000000: 1 GB, for a 2 GB Pi)
     A("--cmdline", default="debug=0x14e serial=3 -v -noprogress keepsyms=1 rd=md0 dsptest=1")
     A("--qemu", default="qemu-system-aarch64"); A("--run", type=int, default=0); A("--qemu-args", default="")
     A("--reuse", action="store_true", help="keep the kernel translated by a previous run")

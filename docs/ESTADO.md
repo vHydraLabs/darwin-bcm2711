@@ -104,3 +104,12 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
   1024 bloques). Las paradas por criptografía bajaron unas 22 veces.
 - La pantalla de macOS es ahora de 1280x720 también en la Pi, y la placa de video la agranda al monitor: macOS dibuja
   cada cuadro con el procesador, y así son 2,25 veces menos píxeles que en 1920x1080.
+
+## 27/12: más memoria para macOS
+
+- El LOG de una noche entera en la Pi: macOS llegó a la sesión (puntero y una notificación), pero sin fondo, Dock ni
+  barra de menú, y se pasó la noche matando programas por falta de memoria (jetsam). Tenía 1 GB.
+- Ahora macOS tiene 2 GB (de 0x40000000 a 0xC0000000, `--ram-top 0xC0000000` por defecto): la Pi tiene que ser de
+  4 GB o más. En una de 2 GB el monitor lo dice en pantalla y se para (para esa: `--ram-top 0x80000000`). Más arriba
+  de 0xC0000000 está el PCIe virtual: para darle más habría que moverlo.
+- Probado en QEMU con un modelo de Pi 4 de 4 GB: arranca igual y no mata ningún programa (antes, 35 en el mismo tramo).
