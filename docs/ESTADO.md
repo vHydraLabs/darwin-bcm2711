@@ -191,3 +191,7 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
   pero eso tarda 1 minuto. Dos veces la base guardada tenía mal el checksum (`kCSStoreBadChecksumErr`), seguramente
   por apagar sin cerrar macOS. Lo que sigue ocupado 15 minutos o más es otro lsd, y sus mensajes se pierden porque
   macOS no llega a guardarlos antes de que se corte. Sin resolver todavía.
+- **La hora no vuelve atrás entre arranques.** La Pi no tiene reloj con pila: cada arranque empezaba en la hora en que
+  se armó la imagen. Ahora el monitor escribe la hora en la primera línea de `LOG.TXT` cada vez que guarda el log
+  (`malum-pi4 log 1798318446`) y al arrancar sigue desde ahí. En QEMU: el segundo arranque empezó en 22:07 en vez de
+  22:01, con `[usb] clock starts from the last save in LOG.TXT` en el log. `tests/usb_virt.sh` pasa.

@@ -15,9 +15,10 @@ one() { # name, log length, devices...
     timeout 50 "$Q" -M virt,highmem=off -cpu cortex-a72 -m 512 -nographic -monitor none -kernel "$O/t$l.elf" -drive if=none,id=d,format=raw,file="$O/$n.img" "$@" > "$O/$n.txt" 2>&1 || true
     python3 - "$O" "$n" "$l" <<'P'
 import sys; o, n, l = sys.argv[1], sys.argv[2], int(sys.argv[3]); a = open(f"{o}/stick.img", "rb").read(); b = open(f"{o}/{n}.img", "rb").read()
-p = a.index(b"malum-pi4 log\n"); size = 1 << 20; log = bytes(10 if i % 61 == 60 else 97 + (i // 61 + i) % 26 for i in range(l)); room = size - 14
-want = b"malum-pi4 log\n" + (log if l <= room else log[:room // 4] + log[room // 4 + l - room:]).ljust(room, b"\n")
-t = open(f"{o}/{n}.txt").read(); print(f"{n:14}", "RESULT ok" in t, "log", b[p:p + size] == want, "rest untouched", a[:p] == b[:p] and a[p + size:] == b[p + size:], "" if "RESULT ok" in t else t[-300:])
+p = a.index(b"malum-pi4 log\n"); size = 1 << 20; log = bytes(10 if i % 61 == 60 else 97 + (i // 61 + i) % 26 for i in range(l)); room = size - 25
+head = b[p:p + 25]; ok_head = head[:14] == b"malum-pi4 log " and head[14:24].isdigit() and int(head[14:24]) >= 1766600000 and head[24:] == b"\n"
+want = head + (log if l <= room else log[:room // 4] + log[room // 4 + l - room:]).ljust(room, b"\n")
+t = open(f"{o}/{n}.txt").read(); print(f"{n:14}", "RESULT ok" in t, "log", ok_head and b[p:p + size] == want, "rest untouched", a[:p] == b[:p] and a[p + size:] == b[p + size:], "" if "RESULT ok" in t else t[-300:])
 P
 }
 one usb3 50000 -device qemu-xhci,id=x -device usb-storage,drive=d,bus=x.0 & one long 1500000 -device qemu-xhci,id=x -device usb-storage,drive=d,bus=x.0 &

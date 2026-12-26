@@ -4,7 +4,7 @@
 #undef USB_PA
 #define USB_PA 0x44000000ULL
 #include "../el2/usb.c"
-volatile u32 probing;
+volatile u32 probing; u64 build_epoch = 1766600000;
 #define PL 0x09000000ULL
 void putch(char c) { MMIO(PL) = c; } void puts_(const char *s) { while (*s) putch(*s++); }
 void hex(u64 v) { puts_("0x"); for (int i = 28; i >= 0; i -= 4) putch("0123456789abcdef"[v >> i & 15]); }

@@ -147,6 +147,10 @@ static int find_log(Dev *d) {
                 if (logclus < 2 || !rw(d, 0, datalba + (logclus - 2) * spc, buf, 1)) return say("reading LOG.TXT");
                 static const u8 mark[] = "malum-pi4 log";
                 for (k = 0; k < 13; k++) if (buf[k] != mark[k]) return say("LOG.TXT is not ours");
+                /* The Pi has no clock that keeps time while it is off. usb_write puts the time of the last save after
+                 * the mark; starting from it, time never goes back from one boot to the next. */
+                u64 t = 0; for (k = 14; k < 24 && buf[13] == ' ' && buf[k] >= '0' && buf[k] <= '9'; k++) t = t * 10 + buf[k] - '0';
+                if (k == 24 && t > build_epoch) { build_epoch = t; LOG("[usb] clock starts from the last save in LOG.TXT"); logkv("time", t); LOG("\n"); }
                 return 1;
             }
         }
@@ -329,7 +333,8 @@ int usb_start(u64 base) {
 /* Replace the contents of LOG.TXT; the rest of the file becomes empty lines. */
 int usb_write(const u8 *log, u32 len) {
     u32 per = spc * 512, c = logclus, done = 0; u8 *out = buf + 0x8000;                              /* bounce buffer, at most 16 KiB at a time */
-    static const char head[] = "malum-pi4 log\n"; const u32 hn = sizeof head - 1; u32 room = logsize - hn, skip = 0, keep = len;
+    char head[] = "malum-pi4 log 0000000000\n"; const u32 hn = sizeof head - 1; u32 room = logsize - hn, skip = 0, keep = len;
+    for (u64 t = build_epoch + RD(cntpct_el0) / RD(cntfrq_el0), k = 23; k >= 14; k--, t /= 10) head[k] = '0' + t % 10;
     if (len > room) { keep = room / 4; skip = len - room; }                                          /* the start and the end matter most */
     while (done < logsize && c >= 2 && c < 0x0ffffff8) {
         for (u32 o = 0; o < per && done < logsize;) {
