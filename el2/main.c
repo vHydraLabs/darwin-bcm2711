@@ -164,6 +164,7 @@ static void handle_sync2(Frame *f) {
             /* XNU may already have retired this page and left the TLB entry for later: run it again so that it faults. */
             if (!pa) mmu_forget(pc);
             int r = pa ? emulate(f, w, 1, pc, spsr) : 1;
+            { int tramp_refill(u64 pc); if (pa && !w && !r && tramp_refill(pc)) r = 1; }       /* a trampoline's page came back from disk */
             /* A valid instruction reported as undefined: the CPU fetched something older. Clean the page and run it again, once. */
             /* On the Pi this happens: the CPU still runs an older copy of the code (an old translation of the address, or
              * old lines in the instruction cache). Drop both and run it again, a few times, before letting XNU kill it. */

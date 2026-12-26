@@ -27,7 +27,9 @@ static u8 taken[NFREE];                                     /* a page of the lis
 static s64 below = -4096;                                   /* the next page to use under the cache, going down */
 /* The trampoline pages, by offset. Changed with the mmu lock held, which its readers hold too. */
 static struct { s64 off; u32 pa, used; } tp[MAXP]; static u32 ntp;
-static struct { u64 off, at; u32 w; } site[16384];        /* each patched site and its trampoline, +1 */
+static struct { u64 off, at; u32 w, tail; } site[16384];  /* each patched site and its trampoline, +1; tail: in cache_tail */
+#define NTAIL (sizeof cache_tail / sizeof *cache_tail)
+static u16 tail_used[NTAIL];                                /* bytes of each zero run given to trampolines */
 static volatile u32 tlock; static u64 n_sites;
 u64 tramp_stats[3];                                          /* sites patched, trampoline pages, sites that could not be */
 
@@ -96,6 +98,35 @@ static int pick(s64 u, u64 slide) {
     return -1;
 }
 
+/* No trampoline page in reach: a zero run of the cache's own code pages, the nearest with room (its offset, or 1). The
+ * trampoline is then written into Apple's page in memory, like the other patches of user code. */
+static s64 pick_tail(s64 u, u32 *k, const u8 *skip) {     /* skip: runs tried already (their page is not in memory) */
+    s64 best = 1; u32 bi = 0;
+    for (u32 i = 0; i < NTAIL; i++) {
+        s64 at = (s64)(cache_tail[i] >> 8 << 6); u32 len = (u32)(cache_tail[i] & 255) << 6;
+        if (skip[i] || tail_used[i] + (u32)LONGEST > len || dist(at, u) > REACH) continue;
+        at += tail_used[i];
+        if (best == 1 || dist(at, u) < dist(best, u)) { best = at; bi = i; }
+    }
+    *k = bi; return best;
+}
+static int write_tail(u64 slide, s64 at, u32 w, u64 back) {                /* words written, 0 if the page is not there */
+    u32 fsc, buf[24]; u64 va = TRAMP_REGION + slide + at;
+    u32 n = lse_tramp(w, va, back, buf); if (!n) return 0;
+    u32 *g = (u32 *)guest_va(va, 0, 1, &fsc), *g2 = (u32 *)guest_va(va + 4 * n - 4, 0, 1, &fsc);
+    if (!g || !g2 || (u64)g2 - (u64)g != 4 * n - 4) return 0;
+    for (u32 i = 0; i < n; i++) g[i] = buf[i];
+    sync_code((u64)g, 4 * n); return n;
+}
+/* A zero word ran at `pc`: the page that held a trampoline came back from disk without it. Write it again (1) or 0. */
+int tramp_refill(u64 pc) {
+    s64 slide = mmu_cache_slide(); if (slide < 0) return 0;
+    s64 u = (s64)(pc - TRAMP_REGION - slide); int ok = 0;
+    take();
+    for (u32 h = 0; h < sizeof site / sizeof *site; h++)
+        if (site[h].off && site[h].tail && u >= (s64)site[h].at && u < (s64)site[h].at + LONGEST) { ok = write_tail(slide, site[h].at, site[h].w, TRAMP_REGION + slide + site[h].off - 1 + 4) > 0; break; }
+    give(); return ok;
+}
 /* A user atomic at `pc` was just emulated: from now on it runs in its trampoline. */
 void tramp_patch(u64 pc, u32 w) {
     s64 slide = mmu_cache_slide(); if (slide < 0) return;
@@ -106,14 +137,22 @@ void tramp_patch(u64 pc, u32 w) {
     u32 h = (u32)((u >> 2) * 0x9e3779b97f4a7c15ULL >> 50) & (sizeof site / sizeof *site - 1), k = 0;
     for (; k < 64; k++, h = (h + 1) & (sizeof site / sizeof *site - 1)) if (!site[h].off || (site[h].off == u + 1 && site[h].w == w)) break;
     s64 at;
-    if (k < 64 && site[h].off) at = site[h].at;               /* the page came back from disk, or another slide: the same */
+    if (k < 64 && site[h].off) { at = site[h].at; if (site[h].tail && !write_tail(slide, at, w, pc + 4)) { give(); return; } }   /* back from disk, or another slide */
     else {
         int i = k < 64 ? pick(u, slide) : -1;
+        if (i < 0 && k < 64) {
+            static u8 tried[NTAIL]; u32 ti = 0, n = 0; for (u32 j = 0; j < NTAIL; j++) tried[j] = 0;
+            for (int t = 0; t < 32 && !n; t++) { at = pick_tail((s64)u, &ti, tried); if (at == 1) break; tried[ti] = 1; n = write_tail(slide, at, w, pc + 4); }
+            if (!n) { tramp_stats[2]++; give(); return; }
+            tail_used[ti] += 4 * n; site[h].off = u + 1; site[h].w = w; site[h].at = at; site[h].tail = 1; n_sites++;
+            goto branch;
+        }
         if (i < 0) { tramp_stats[2]++; give(); return; }
         at = tp[i].off + tp[i].used; u64 tpa = ((u64)tp[i].pa << 12) + tp[i].used;
         u32 n = lse_tramp(w, TRAMP_REGION + slide + at, pc + 4, (u32 *)tpa); sync_code(tpa, 4 * n);
-        tp[i].used += 4 * n; site[h].off = u + 1; site[h].w = w; site[h].at = at; n_sites++;
+        tp[i].used += 4 * n; site[h].off = u + 1; site[h].w = w; site[h].at = at; site[h].tail = 0; n_sites++;
     }
+branch:
     *(volatile u32 *)code = 0x14000000 | ((u32)((at - (s64)u) >> 2) & 0x3ffffff); sync_code((u64)code, 4);
     tramp_stats[0] = n_sites; tramp_stats[1] = ntp;
     give();

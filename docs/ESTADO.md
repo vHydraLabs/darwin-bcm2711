@@ -95,3 +95,10 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
   programas bajaron de unos 590.000 a 95.000 cada 2 minutos.
 - El informe de cada 2 minutos cuenta también los fallos por tipo, los TLBI por tipo y las instrucciones de kernel
   que más se emulan (lo primero: leer SCTLR_EL1, unas 6.000 veces por segundo).
+- Atómicas: unas 400.000 por arranque no se podían reemplazar porque no había lugar para su trampolín a menos de
+  128 MiB (entre ellas la del rasterizador por software de QuartzCore, que dibuja la pantalla). Ahora los trampolines
+  van también en los tramos de ceros al final del código de cada biblioteca de la caché (`cache_tail` en
+  `el2/cachegaps.h`, de `tools/cachegaps.py`), y si macOS vuelve a leer esa página del disco, se escriben de nuevo.
+  En QEMU ya no queda ninguna sin lugar.
+- SHA1, AES-CTR y AES-CBC (cifrar) de corecrypto se hacen enteros en el monitor, una parada por llamada (o por cada
+  1024 bloques). Las paradas por criptografía bajaron unas 22 veces.

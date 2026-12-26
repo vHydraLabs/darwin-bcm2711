@@ -160,6 +160,12 @@ static const struct { u32 at, n; u32 from[8], to[8]; const char *what; u32 ret; 
                {0x0000a5e1, 0xb940f004, 0x71001021, 0x3ce46805, 0x5400036b, 0x3dc00004, 0xd2800205, 0x4cdf2840}, "corecrypto: AccelerateCrypto_ecb_AES_encrypt in the monitor", 0, 0, 0},
     {0xdd0, 8, {0xd503245f, 0x52801c03, 0x3dc00000, 0x90000002, 0x91328042, 0x3dc00406, 0xb900f023, 0x6f00e402},
                {0x0000a5e2, 0x52801c03, 0x3dc00000, 0x90000002, 0x91328042, 0x3dc00406, 0xb900f023, 0x6f00e402}, "corecrypto: ccaes_arm_encrypt_key256 in the monitor", 0, 0, 0},
+    {0xd40, 8, {0xd503245f, 0x90000123, 0xb5000041, 0xd65f03c0, 0x91130063, 0x4cdf2840, 0x4cdf2875, 0x3cc10410},
+               {0x0000a5e3, 0x90000123, 0xb5000041, 0xd65f03c0, 0x91130063, 0x4cdf2840, 0x4cdf2875, 0x3cc10410}, "corecrypto: AccelerateCrypto_SHA1_compress in the monitor", 0, 0, 0},
+    {0x370, 8, {0xd503245f, 0x90000007, 0x910d00e7, 0x4c4068f0, 0x6e3f1fff, 0x3dc0007e, 0xb940f086, 0x4e1203de},
+               {0x0000a5e4, 0x90000007, 0x910d00e7, 0x4c4068f0, 0x6e3f1fff, 0x3dc0007e, 0xb940f086, 0x4e1203de}, "corecrypto: aes_ctr_crypt in the monitor", 0, 0, 0},
+    {0x3f0, 8, {0xd503245f, 0xb5000042, 0xd65f03c0, 0xb940f005, 0x710280bf, 0x540000e0, 0x710300bf, 0x540000a0},
+               {0x0000a5e5, 0xb5000042, 0xd65f03c0, 0xb940f005, 0x710280bf, 0x540000e0, 0x710300bf, 0x540000a0}, "corecrypto: ccaes_arm_encrypt_cbc in the monitor", 0, 0, 0},
 };
 static int user_patches(volatile u32 *p, u32 pc, u64 *x0) {
     int done = 0;
@@ -526,7 +532,65 @@ static void aes_round(u8 *st, const u8 *k, int mix) {      /* AESE (and AESMC) *
         st[c] = a0 ^ x ^ xt(a0 ^ a1); st[c + 1] = a1 ^ x ^ xt(a1 ^ a2); st[c + 2] = a2 ^ x ^ xt(a2 ^ a3); st[c + 3] = a3 ^ x ^ xt(a3 ^ a0);
     }
 }
+/* One block with an expanded key as corecrypto keeps it (rk: last + 16 bytes; last 160, 192 or 224). */
+static void aes_block(u8 *st, const u8 *rk, u32 last) {
+    for (u32 r = 0; r + 16 < last; r += 16) aes_round(st, rk + r, 1);
+    aes_round(st, rk + last - 16, 0); for (int i = 0; i < 16; i++) st[i] ^= rk[last + i];
+}
+static int aes_key(Frame *f, u64 ctx, u8 *rk, u32 *last, int cbc, u64 pc, u64 spsr) {      /* 1, 0 if not a key, 2 if aborted */
+    if (!gmem(f, ctx + 0xf0, (u8 *)last, 4, 0, pc, spsr)) return 2;
+    if (*last != 160 && *last != 192 && *last != 224) { if (cbc) return 0; *last = *last <= 160 ? 160 : *last <= 192 ? 192 : 224; }   /* as the CTR code reads it */
+    return gmem(f, ctx, rk, *last + 16, 0, pc, spsr) ? 1 : 2;
+}
+/* aes_ctr_crypt(in, out, bytes, ctr, key): CTR mode, a big-endian counter whose low 64 bits count; the counter is
+ * written back. ccaes_arm_encrypt_cbc(key, iv, blocks, in, out) -> 0, the last block written back as the iv.
+ * At most 1024 blocks at a time, then the call starts again with what is left. */
+static int fn_aes_modes(Frame *f, u32 w, u64 pc, u64 spsr) {
+    if (!ready) aes_init();
+    if (!f->x[2] || (w == 0xa5e4 && f->x[2] < 16)) { WR(elr_el1, f->x[30]); return 1; }                 /* nothing to do */
+    u8 rk[256], c[16]; u32 last; int k = aes_key(f, w == 0xa5e4 ? f->x[4] : f->x[0], rk, &last, w == 0xa5e5, pc, spsr);
+    if (k == 2) return 2;
+    if (!k) { f->x[0] = ~0ULL; WR(elr_el1, f->x[30]); return 1; }
+    u64 in = w == 0xa5e4 ? f->x[0] : f->x[3], out = w == 0xa5e4 ? f->x[1] : f->x[4], civ = w == 0xa5e4 ? f->x[3] : f->x[1];
+    u64 n = w == 0xa5e4 ? f->x[2] / 16 : f->x[2], m = n < 1024 ? n : 1024;
+    if (!gmem(f, civ, c, 16, 0, pc, spsr)) return 2;
+    for (u64 b = 0; b < m; b++, in += 16, out += 16) {
+        u8 d[16]; if (!gmem(f, in, d, 16, 0, pc, spsr)) return 2;
+        if (w == 0xa5e4) {
+            u8 ks[16]; for (int i = 0; i < 16; i++) ks[i] = c[i];
+            aes_block(ks, rk, last); for (int i = 0; i < 16; i++) d[i] ^= ks[i];
+            for (int i = 15; i >= 8; i--) if (++c[i]) break;                   /* the low 64 bits, no carry above */
+        } else { for (int i = 0; i < 16; i++) d[i] ^= c[i]; aes_block(d, rk, last); for (int i = 0; i < 16; i++) c[i] = d[i]; }
+        if (!gmem(f, out, d, 16, 1, pc, spsr)) return 2;
+    }
+    if (!gmem(f, civ, c, 16, 1, pc, spsr)) return 2;
+    if (m < n) { if (w == 0xa5e4) { f->x[0] = in; f->x[1] = out; f->x[2] -= m * 16; } else { f->x[3] = in; f->x[4] = out; f->x[2] -= m; } return 1; }
+    if (w == 0xa5e5) f->x[0] = 0;
+    WR(elr_el1, f->x[30]); return 1;
+}
 static int fn_jumped;
+/* AccelerateCrypto_SHA1_compress(state[5], nblocks, data): the SHA1 instructions, ~80 traps a block, are not on the A72.
+ * At most 1024 blocks at a time: then the call runs again from its start with what is left, so EL2 never holds on long. */
+static u32 rol(u32 v, u32 n) { return v << n | v >> (32 - n); }
+static int fn_sha1(Frame *f, u64 pc, u64 spsr) {
+    u32 h[5]; u64 n = f->x[1], p = f->x[2], k = n < 1024 ? n : 1024;
+    if (!gmem(f, f->x[0], (u8 *)h, 20, 0, pc, spsr)) return 2;
+    for (u64 b = 0; b < k; b++, p += 64) {
+        u8 m[64]; u32 W[80]; if (!gmem(f, p, m, 64, 0, pc, spsr)) return 2;
+        for (int i = 0; i < 16; i++) W[i] = (u32)m[4 * i] << 24 | (u32)m[4 * i + 1] << 16 | (u32)m[4 * i + 2] << 8 | m[4 * i + 3];
+        for (int i = 16; i < 80; i++) W[i] = rol(W[i - 3] ^ W[i - 8] ^ W[i - 14] ^ W[i - 16], 1);
+        u32 a = h[0], bb = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 80; i++) {
+            u32 fn = i < 20 ? (bb & c) | (~bb & d) : i < 40 ? bb ^ c ^ d : i < 60 ? (bb & c) | (bb & d) | (c & d) : bb ^ c ^ d;
+            u32 kk = i < 20 ? 0x5a827999 : i < 40 ? 0x6ed9eba1 : i < 60 ? 0x8f1bbcdc : 0xca62c1d6;
+            u32 t = rol(a, 5) + fn + e + kk + W[i]; e = d; d = c; c = rol(bb, 30); bb = a; a = t;
+        }
+        h[0] += a; h[1] += bb; h[2] += c; h[3] += d; h[4] += e;
+    }
+    if (!gmem(f, f->x[0], (u8 *)h, 20, 1, pc, spsr)) return 2;
+    if (k < n) { f->x[1] = n - k; f->x[2] = p; return 1; }          /* elr stays at the call: the rest next time */
+    WR(elr_el1, f->x[30]); return 1;
+}
 static int fn_aes(Frame *f, u32 w, u64 pc, u64 spsr) {
     if (!ready) aes_init();
     if (w == 0xa5e1) {                                     /* AccelerateCrypto_ecb_AES_encrypt(ctx, nblocks, in, out) -> 0 */
@@ -574,6 +638,8 @@ int emulate(Frame *f, u32 w, int el0, u64 pc, u64 spsr) {
     int r = 0; u32 top = w >> 24;
     if (el0 && one_to_one(w) && rewrite_page(pc, f)) return 1; /* run the rewritten page */
     if (el0) { u32 l = ldraa_to_ldr(w); if (l && patch_word(pc, w, l)) return 1; }   /* elr stays at pc: it runs again as LDR */
+    if (el0 && (w == 0xa5e4 || w == 0xa5e5)) { r = fn_aes_modes(f, w, pc, spsr); emul_count[1]++; return r; }
+    if (el0 && w == 0xa5e3) { r = fn_sha1(f, pc, spsr); emul_count[1]++; return r; }
     if (el0 && (w == 0xa5e1 || w == 0xa5e2)) { fn_jumped = 0; r = fn_aes(f, w, pc, spsr); emul_count[1]++; return r; }
     if (top == 0xd5) r = sysreg(f, w, el0);
     else if ((w & 0x3b000000) == 0x38000000 || (w & 0x3f000000) == 0x08000000 || (w & 0x3f000000) == 0x19000000) { r = atomics(f, w, el0, pc, spsr); emul_count[el0 ? 0 : 2]++; if (el0) count_hot(pc, w); if (r == 1 && el0) tramp_patch(pc, w); }
