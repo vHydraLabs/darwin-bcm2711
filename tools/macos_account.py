@@ -119,6 +119,26 @@ def show_full_name(data: Path) -> None:
     _root_file(path, plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY), 0o644)
 
 
+def never_idle(data: Path, home: Path) -> None:
+    """No screen saver, lock or sleep for being idle: the Pi's desktop takes long enough to come up that macOS's
+    20 minutes of idle time ran out first, and the session opened straight to the lock screen."""
+    for path, values, owned in ((data / "Library/Preferences/com.apple.screensaver.plist", {"idleTime": 0}, True),
+                                (home / "Library/Preferences/com.apple.screensaver.plist",
+                                 {"idleTime": 0, "askForPassword": 0}, False)):
+        prefs = plistlib.loads(path.read_bytes()) if path.exists() else {}
+        prefs.update(values)
+        data_ = plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY)
+        if owned:
+            _root_file(path, data_, 0o644)
+        else:                                               # the home's files are given to the user afterwards
+            path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(data_); path.chmod(0o644)
+    timers = {"Display Sleep Timer": 0, "System Sleep Timer": 0, "Disk Sleep Timer": 0}
+    power = data / "Library/Preferences/SystemConfiguration/com.apple.PowerManagement.plist"
+    prefs = plistlib.loads(power.read_bytes()) if power.exists() else {}
+    prefs.setdefault("Custom Profile", {}).setdefault("AC Power", {}).update(timers)
+    _root_file(power, plistlib.dumps(prefs), 0o644)
+
+
 def wallpaper_index(url: str = WALLPAPER_URL, now: datetime | None = None) -> dict:
     """com.apple.wallpaper's Store/Index.plist with one still image for every space and display."""
     when = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(tzinfo=None)
@@ -181,6 +201,7 @@ def install(data: Path, system: Path, account: Path, kcpassword_file: Path | Non
     setup.parent.mkdir(parents=True, exist_ok=True)
     setup.write_bytes(plistlib.dumps(setup_assistant_prefs(system), fmt=plistlib.FMT_BINARY))
     setup.chmod(0o600)
+    never_idle(data, home)
     for path in [home, *home.rglob("*")]:
         os.lchown(path, UID, GID)
     home.chmod(0o750)

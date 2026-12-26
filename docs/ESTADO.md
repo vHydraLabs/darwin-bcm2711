@@ -182,4 +182,12 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
     que lsd vuelva a registrar las apps en cada arranque (ver abajo cuando se confirme).
 - **Pantalla de macOS 1152x648** (antes 1280x720): 2,8 veces menos píxeles que 1080p (antes 2,25). La placa de video
   la sigue agrandando al monitor. Probado en QEMU: el escritorio se ve bien.
-
+- **Sin bloqueo por inactividad.** Con la fecha bien, en QEMU la sesión se abrió en la pantalla de bloqueo pidiendo
+  contraseña: el escritorio tardó más que los 20 minutos de inactividad de macOS. `tools/macos_account.py`
+  (`never_idle`) ahora pone `idleTime` 0 en `com.apple.screensaver` (sistema y usuario), `askForPassword` 0 para el
+  usuario, y los temporizadores de reposo en 0. Probado sobre un disco falso; en macOS todavía no (hace falta armar el
+  disco en la Mac con `build.sh --completo`).
+- **lsd**, lo que se sabe: el lsd de root vuelve a "sembrar" la base en cada arranque (`Seeding database with UID: 0`),
+  pero eso tarda 1 minuto. Dos veces la base guardada tenía mal el checksum (`kCSStoreBadChecksumErr`), seguramente
+  por apagar sin cerrar macOS. Lo que sigue ocupado 15 minutos o más es otro lsd, y sus mensajes se pierden porque
+  macOS no llega a guardarlos antes de que se corte. Sin resolver todavía.
