@@ -12,13 +12,14 @@ DAEMONS_1 = "rapportd icloud.searchpartyd backupd coreduetd dasd peakpowermanage
 AGENTS_1 = """rapportd duetexpertd parsecd accessibility.axassetsd intelligenceflowd intelligenceplatformd imagent
 ap.promotedcontentd ap.adprivacyd"""
 # Hardware a Pi 4 does not have, servers nobody uses here, telemetry, updates, iCloud, Siri, games, phones. bluetoothd stays:
-# WindowServer looks it up at start and retries without end when it is missing.
+# WindowServer looks it up at start and retries without end when it is missing. biometrickitd stays too: without it coreauthd
+# waits in BiometricKit and keeps a core busy for minutes whenever the lock screen asks for the password (seen in QEMU).
 DAEMONS_2 = """AirPlayXPCHelper AppleQEMUGuestAgent AssetCache.builtin AssetCacheLocatorService AssetCacheManagerService
 AssetCacheTetheratorService CSCSupportd GameController.gamecontrollerd ManagedClient.cloudconfigurationd ManagedClient.enroll
 ManagedClient.startup ODSAgent PerfPowerServices PerfPowerServicesExtended PowerUIAgent SubmitDiagInfo WirelessRadioManager
 accessoryupdaterd adid airport.wps airportd analyticsd aned aneuserd aonsensed appleh13camerad appleh16camerad appleseed.fbahelperd
 applessdstatistics appstored apsd attentionawarenessd audioanalyticsd avbdeviced awdd backupd-helper betaenrollmentd biomed
-biometrickitd BluetoothUIService bosreporter boswatcher cameracaptured contextstored corekdld corercd corespeechd_system
+BluetoothUIService bosreporter boswatcher cameracaptured contextstored corekdld corercd corespeechd_system
 countryd dprivacyd dspluginhelperd ecosystemanalyticsd eoshostd familycontrols filesystems.userfsd findmy.findmybeaconingd
 findmymacd findmymacmessenger firmwaresyncd gamepolicyd griddatad handwritingd audio.isolated.historicalaudiod icloud.findmydeviced
 idleassetsd ifdreader installcoordinationd iomfb_bics_daemon kcgend lightsoutmanagementd liquiddetectiond locationd

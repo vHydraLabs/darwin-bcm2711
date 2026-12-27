@@ -185,8 +185,8 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
 - **Sin bloqueo por inactividad.** Con la fecha bien, en QEMU la sesión se abrió en la pantalla de bloqueo pidiendo
   contraseña: el escritorio tardó más que los 20 minutos de inactividad de macOS. `tools/macos_account.py`
   (`never_idle`) ahora pone `idleTime` 0 en `com.apple.screensaver` (sistema y usuario), `askForPassword` 0 para el
-  usuario, y los temporizadores de reposo en 0. Probado sobre un disco falso; en macOS todavía no (hace falta armar el
-  disco en la Mac con `build.sh --completo`).
+  usuario, y los temporizadores de reposo en 0. Probado sobre un disco falso. En QEMU no alcanzó: ver "abrir
+  aplicaciones en QEMU", más abajo.
 - **lsd**, lo que se sabe: el lsd de root vuelve a "sembrar" la base en cada arranque (`Seeding database with UID: 0`),
   pero eso tarda 1 minuto. Dos veces la base guardada tenía mal el checksum (`kCSStoreBadChecksumErr`), seguramente
   por apagar sin cerrar macOS. Lo que sigue ocupado 15 minutos o más es otro lsd, y sus mensajes se pierden porque
@@ -195,3 +195,27 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
   se armó la imagen. Ahora el monitor escribe la hora en la primera línea de `LOG.TXT` cada vez que guarda el log
   (`malum-pi4 log 1798318446`) y al arrancar sigue desde ahí. En QEMU: el segundo arranque empezó en 22:07 en vez de
   22:01, con `[usb] clock starts from the last save in LOG.TXT` en el log. `tests/usb_virt.sh` pasa.
+
+## 27/12: abrir aplicaciones en QEMU
+
+- **La sesión ya no arranca bloqueada.** `never_idle` no alcanzaba: con esos ajustes puestos, la sesión de QEMU seguía
+  apareciendo con la pantalla de bloqueo. La causa: macOS anota en `/Library/Preferences/com.apple.loginwindow.plist`
+  `autoLoginUserScreenLocked = true` cuando la pantalla se bloquea, y en el arranque siguiente el login automático
+  abre la sesión ya bloqueada. Como la Pi se apaga desenchufándola, eso quedaba para siempre.
+  `tools/macos_account.py` ahora lo deja en `false`. Probado en QEMU poniéndolo en `false` en el disco de prueba: el
+  escritorio llegó a los 570 s sin pedir contraseña. powerd mueve el archivo de reposo a
+  `/Library/Preferences/com.apple.PowerManagement.plist` y deja ahí los temporizadores en 0 (visto en ese disco).
+- **biometrickitd queda encendido** (`tools/light.py`). Sin él, coreauthd ocupa un núcleo minutos enteros esperando a
+  BiometricKit cada vez que la pantalla de bloqueo pide la contraseña. Con él encendido, coreauthd no aparece entre
+  los procesos ocupados y el Dock llegó antes (517 s contra 570–600 s).
+- **Probado con el mouse:** el menú Apple abre; "Acerca de esta Mac" abre en ~90 s (macOS 15.6.1, 1,98 GB);
+  "Más información…" abre Ajustes del Sistema en ~4 min la primera vez, con la pantalla "Pi HDMI Display 1152x648".
+  El Centro de notificaciones abre con sus widgets.
+- **El teclado no llega a las aplicaciones.** El monitor entrega todas las teclas (en QEMU, 122 de 122: `nkeys`,
+  `khead` y `ktail` del monitor) y el driver de macOS las toma, pero ninguna aplicación las recibe (Cmd+Espacio, Esc,
+  Cmd+N, Cmd+F, escribir en Ajustes). Solo el mouse tiene su `AppleUserHIDEventDriver` en el log del kernel; el
+  teclado no. Es lo próximo.
+- En el disco de prueba de QEMU están todas las aplicaciones de Apple, y sus widgets (Bolsa, Calendario, Podcasts,
+  Fotos, Casa…) se llevan casi todo el procesador al abrir "Escritorio y Dock". El disco de `--completo` borra esas
+  aplicaciones, y sus widgets van dentro de ellas.
+- macOS ve 1,98 GB: es el límite de 2 GB de arriba (por encima de 0xC0000000 está el PCIe virtual).

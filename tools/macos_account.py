@@ -132,11 +132,18 @@ def never_idle(data: Path, home: Path) -> None:
             _root_file(path, data_, 0o644)
         else:                                               # the home's files are given to the user afterwards
             path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(data_); path.chmod(0o644)
+    # macOS 15 asks for the password once the display turns off, and remembers the lock across a restart
+    # (autoLoginUserScreenLocked): the Pi is switched off by unplugging it, so the next automatic login came up locked too.
+    # powerd moves this file to /Library/Preferences/com.apple.PowerManagement.plist, "AC Power" at the top (seen in QEMU).
     timers = {"Display Sleep Timer": 0, "System Sleep Timer": 0, "Disk Sleep Timer": 0}
     power = data / "Library/Preferences/SystemConfiguration/com.apple.PowerManagement.plist"
     prefs = plistlib.loads(power.read_bytes()) if power.exists() else {}
     prefs.setdefault("Custom Profile", {}).setdefault("AC Power", {}).update(timers)
     _root_file(power, plistlib.dumps(prefs), 0o644)
+    login = data / "Library/Preferences/com.apple.loginwindow.plist"
+    prefs = plistlib.loads(login.read_bytes()) if login.exists() else {}
+    prefs["autoLoginUserScreenLocked"] = False
+    _root_file(login, plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY), 0o644)
 
 
 def wallpaper_index(url: str = WALLPAPER_URL, now: datetime | None = None) -> dict:
