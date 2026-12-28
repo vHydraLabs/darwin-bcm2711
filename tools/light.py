@@ -12,7 +12,8 @@ DAEMONS_1 = "rapportd icloud.searchpartyd backupd coreduetd dasd peakpowermanage
 AGENTS_1 = """rapportd duetexpertd parsecd accessibility.axassetsd intelligenceflowd intelligenceplatformd imagent
 ap.promotedcontentd ap.adprivacyd"""
 # Hardware a Pi 4 does not have, servers nobody uses here, telemetry, updates, iCloud, Siri, games, phones. bluetoothd stays:
-# WindowServer looks it up at start and retries without end when it is missing. biometrickitd stays too: without it coreauthd
+# WindowServer looks it up at start and retries without end when it is missing. mobileassetd and thermalmonitord stay up for
+# good (KeepAlive) and were busy at every start in QEMU; the cmio jobs are for cameras. biometrickitd stays too: without it coreauthd
 # waits in BiometricKit and keeps a core busy for minutes whenever the lock screen asks for the password (seen in QEMU).
 DAEMONS_2 = """AirPlayXPCHelper AppleQEMUGuestAgent AssetCache.builtin AssetCacheLocatorService AssetCacheManagerService
 AssetCacheTetheratorService CSCSupportd GameController.gamecontrollerd ManagedClient.cloudconfigurationd ManagedClient.enroll
@@ -30,7 +31,9 @@ retimerd rtcreportingd screensharing sntpd softwareupdate_firstrun_tasks softwar
 systemstats.analysis systemstats.daily systemstats.microstackshot_periodic tailspind threadradiod timesync.audioclocksyncd
 touchbarserver tracd triald.system ucupdate.plist usbaudiod usbctelemetryd warmd wifiFirmwareLoader wifianalyticsd wifip2pd
 wifivelocityd xartstorageremoted xsan ReportCrash.Root spindump coresymbolicationd osanalytics.osanalyticshelper
-XProtect.daemon.scan XProtect.daemon.scan.startup XProtect.agent.scan mobile.obliteration =org.apache.httpd =org.cups.cupsd =org.net-snmp.snmpd =org.openldap.slapd =com.vix.cron"""
+XProtect.daemon.scan XProtect.daemon.scan.startup XProtect.agent.scan mobile.obliteration mobileassetd thermalmonitord thermald
+cmio.registerassistantservice cmio.uvcassistantextension cmio.VDCAssistant cmio.AVCAssistant cmio.IIDCVideoAssistant
+cmio.iOSScreenCaptureAssistant =org.apache.httpd =org.cups.cupsd =org.net-snmp.snmpd =org.openldap.slapd =com.vix.cron"""
 AGENTS_2 = """AMPArtworkAgent AMPDeviceDiscoveryAgent AMPDevicesAgent AMPLibraryAgent AMPSystemPlayerAgent AOSHeartbeat AOSPushRelay
 AddressBook.AssistantService AddressBook.SourceSync AddressBook.abd AirPlayUIAgent BTServer.le.agent BTServer.cloudpairing BiomeAgent
 CallHistoryPluginHelper CallHistorySyncHelper cloudsettingssyncagent CommCenter ContextStoreAgent ExpansionSlotNotification
@@ -56,7 +59,7 @@ siriknowledged sirittsd sociallayerd sportsd spotlightknowledged spotlightknowle
 storedownloadd suggestd symptomsd-diag.agent synapse.contentlinkingd syncdefaultsd telephonyutilities.callservicesd textunderstandingd
 thermaltrap tipsd translationd transparencyd triald uarppersonalizationd videoconference.camera videosubscriptionsd voicebankingd voicememod
 watchlistd weatherd wifi.WiFiAgent ReportCrash ReportCrash.Self spindump_agent XProtect.agent.scan.startup
-followupd cdpd icloud.fmfd findmy.findmylocateagent.user ap.adservicesd tipsd.launcher appleaccount.agent.followup"""
+cmio.LaunchCMIOUserExtensionsAgent followupd cdpd icloud.fmfd findmy.findmylocateagent.user ap.adservicesd tipsd.launcher appleaccount.agent.followup"""
 # Never turn these off: the login window, the desktop or one of the six applications stops without them.
 KEEP = set("""WindowServer loginwindow hidd logd syslogd notifyd configd cfprefsd.xpc.daemon cfprefsd.xpc.agent distnoted.xpc.daemon distnoted.xpc.agent
 UserEventAgent-System UserEventAgent-Aqua UserEventAgent-LoginWindow opendirectoryd securityd securityd.system secd secinitd trustd trustd.agent

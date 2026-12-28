@@ -245,3 +245,19 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
 - Spotlight no encuentra aplicaciones: la versión liviana apaga su índice (`metadata.mds`). Para abrir apps: Launchpad,
   el Dock o Finder.
 - Una prueba que no era la causa: con `IOMatchDefer` el teclado se creó después de kernelmanagerd y siguió sin driver.
+
+## 28/12: a dónde se va el arranque (QEMU)
+
+- Con el teclado andando, desde la Terminal de macOS se leyó `log show` del arranque. Hasta el escritorio:
+  loginwindow arranca a los ~60 s; el inicio de sesión automático tarda ~100 s (SecurityAgent abre su ayudante
+  SecurityAgentHelper, una aplicación, y eso solo lleva ~50 s; verificar la contraseña ~14 s); abrir Dock, Finder y la
+  barra de menús ~85 s. Todo el tiempo los 4 núcleos están ocupados: no hay una espera fija que sacar, es trabajo.
+- kernelmanagerd tarda ~2 min en validar los drivers (dexts): el volumen del sistema no está "sellado" para el kernel
+  (`openat_authenticated_np` falla con error 80) y valida la firma de cada uno. Por eso el mouse y el teclado andan
+  recién ~2 min después de que arranca. Va en paralelo con el resto.
+- QEMU es muy lento para medir: un bucle de bash tarda 27,6 s en macOS en QEMU y 0,37 s nativo en la misma máquina
+  (75 veces). La Pi 4 es unas 4-5 veces más lenta que esa máquina en nativo, así que los tiempos de QEMU exageran
+  mucho; el número real sale del LOG.TXT de la Pi (`[mon] boot seconds`).
+- Apagados además (tools/light.py): mobileassetd y thermalmonitord (siempre activos, KeepAlive), thermald y los
+  servicios de cámaras (cmio). En QEMU el Dock apareció a los 320 s en vez de 350 s; escritorio, Finder y Terminal
+  bien.
