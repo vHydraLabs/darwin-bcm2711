@@ -82,12 +82,16 @@ SETTINGS = {
 # The default wallpaper of 15 is a video. This is its still JPEG, which the CPU can draw. Same file as ProjectMalum's wallpaper_index().
 WALLPAPER = "file:///System/Library/PrivateFrameworks/SystemDesktopAppearance.framework/Resources/DefaultBackground.jpg"
 def wallpaper():
-    choice = {"Configuration": plistlib.dumps({"type": "imageFile", "url": {"relative": WALLPAPER}}, fmt=plistlib.FMT_BINARY), "Files": [], "Provider": "com.apple.wallpaper.choice.image"}
+    # The layout macOS 15 writes itself when a picture is chosen (System Events "set picture"): the desktop entry names the
+    # file in Files and says how to fill the screen; the idle (screen saver) entry keeps the older form.
     # The Pi has no clock that keeps time: macOS can start at 1970. A choice set "in the future" was thrown away and the
-    # agent went back to the video, which it cannot play: the screen was the yellow error wallpaper. So the date is 1970,
-    # and the layout is the "linked" one that the agent writes itself in 15.
-    then = datetime.datetime(1970, 1, 1, 0, 0, 1); entry = {"Content": {"Choices": [choice], "EncodedOptionValues": "$null", "Shuffle": "$null"}, "LastSet": then, "LastUse": then}
-    every = {"Linked": entry, "Type": "linked"}; return {"AllSpacesAndDisplays": every, "Displays": {}, "Spaces": {}, "SystemDefault": every}
+    # agent went back to the video, which it cannot play: the screen was the yellow error wallpaper. So the date is 1970.
+    then = datetime.datetime(1970, 1, 1, 0, 0, 1); B = lambda x: plistlib.dumps(x, fmt=plistlib.FMT_BINARY)
+    def entry(choice): return {"Content": {"Choices": [dict(choice, Provider="com.apple.wallpaper.choice.image")], "Shuffle": "$null"}, "LastSet": then, "LastUse": then}
+    idle = entry({"Configuration": B({"type": "imageFile", "url": {"relative": WALLPAPER}}), "Files": []})
+    blue = {"components": [65 / 255, 105 / 255, 170 / 255, 1.0], "colorSpace": B("kCGColorSpaceGenericRGB")}
+    desktop = entry({"Configuration": B({"backgroundColor": blue, "placement": 1}), "Files": [{"relative": WALLPAPER}]})
+    return {"AllSpacesAndDisplays": {"Idle": idle, "Type": "idle"}, "Displays": {}, "Spaces": {}, "SystemDefault": {"Desktop": desktop, "Idle": idle, "Type": "individual"}}
 def label(s): return s[1:] if s[0] == "=" else "com.apple." + s
 def lists(level):
     r = [(DAEMONS_1 + (" " + DAEMONS_2 if level > 1 else "")).split(), (AGENTS_1 + (" " + AGENTS_2 if level > 1 else "")).split()]

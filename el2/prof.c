@@ -66,7 +66,7 @@ void prof_report(u64 ticks) {
     all = ticks * 4;                                                         /* counter ticks on 4 cores */
     LOG("\n[mon] time"); tenths("user", pct(s[0], tot)); tenths("kernel", pct(s[1], tot)); tenths("idle", pct(s[2], tot)); tenths("monitor", pct(mon, all));
     LOG("\n[mon] monitor");
-    for (u32 i = 0; i < P_N; i++) if (n[i]) { tenths(pname[i], pct(t[i], all)); LOG("/"); logdec(n[i] * RD(cntfrq_el0) / (ticks ? ticks : 1)); LOG("ps"); }
+    for (u32 i = 0; i < P_N; i++) if (n[i]) { tenths(pname[i], pct(t[i], all)); LOG("/"); logdec(n[i] * timer_hz / (ticks ? ticks : 1)); LOG("ps"); }
     extern u64 fault_kind[6], tlbi_kind[3];
     LOG("\n[mon] faults kernel-data="); logdec(fault_kind[0]); LOG(" kernel-code="); logdec(fault_kind[1]); LOG(" user-data="); logdec(fault_kind[2]);
     LOG(" user-code="); logdec(fault_kind[3]); LOG(" to-macos="); logdec(fault_kind[4]);
@@ -90,7 +90,7 @@ void prof_report(u64 ticks) {
     }
     /* Seconds from power-on to when each of these processes was first seen, in a sample or in the 2-minute process list
  * (0: not yet). The list makes it at most 2 minutes late for a process that never runs while sampled. */
-    { u64 hz = RD(cntfrq_el0); LOG("\n[mon] boot seconds now="); logdec(RD(cntpct_el0) / hz);
+    { u64 hz = timer_hz; LOG("\n[mon] boot seconds now="); logdec(RD(cntpct_el0) / hz);
       for (u32 i = 0; i < NMILE; i++) { LOG(" "); LOG(mile[i]); LOG("="); logdec(mile_t[i] / hz); } }
     /* Busy processes: samples in each, user+kernel, of all cores (100 a second each). */
     LOG("\n[mon] busy processes");

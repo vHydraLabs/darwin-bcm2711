@@ -60,7 +60,19 @@ static void pcie_off(void) {
     if (probing == 1) { MMIO(0xfd509210) = v | 3; __asm__ volatile("dsb sy\nisb"); }
     probing = 0;
 }
-void board_early(void) { uart_init(); fb_init(); pcie_off(); }
+u64 timer_hz = 24000000;
+/* macOS counts time in ticks of a 24 MHz counter, as on Apple's chips: its Swift code turns nanoseconds into ticks with
+ * that rate written in (3/125), whatever the device tree says. At the Pi's 54 MHz every Swift timer (Task.sleep,
+ * the watchdogs of WallpaperAgent) went off at once, and the wallpaper was thrown away. The Pi's counter runs off its
+ * 54 MHz crystal through a prescaler the firmware leaves at 1:1 (0x80000000): 2^31 * 24/54 makes it 24 MHz.
+ * The 1 MHz system timer then says what rate the counter really has. */
+static void timer_24mhz(void) {
+    MMIO(0xff800008) = 954437177;
+    u32 t0 = MMIO(0xfe003004); u64 c0 = RD(cntpct_el0);
+    while (MMIO(0xfe003004) - t0 < 20000) ;
+    u64 hz = (RD(cntpct_el0) - c0) * 50; timer_hz = (hz + 500000) / 1000000 * 1000000;
+}
+void board_early(void) { timer_24mhz(); uart_init(); fb_init(); pcie_off(); }
 
 static void draw(u32 x, u32 y, u8 c) {
     if (cell[y][x] == c) return;
@@ -160,7 +172,7 @@ int board_unpack(void) {
         for (u64 o = 0; o < size; o += CHUNK) bad += !unpack(p[2] + o / CHUNK, p[0] + o, size - o < CHUNK ? size - o : CHUNK, 0);
     }
     __asm__ volatile("dsb ish\nic ialluis\ndsb ish\nisb");
-    LOG("[mon]"); logkv("seconds", (RD(cntpct_el0) - t0) / RD(cntfrq_el0)); logkv("repaired", repaired); logkv("lost", bad); LOG("\n");
+    LOG("[mon]"); logkv("seconds", (RD(cntpct_el0) - t0) / timer_hz); logkv("repaired", repaired); logkv("lost", bad); LOG("\n");
     if (bad) { LOG("[mon] macos15.bin did not arrive intact: copy it to the USB stick again, or use another stick.\n"); board_halt(); }
     LOG("[mon] payload ok, starting macOS\n");
     return 1;
@@ -278,7 +290,7 @@ u32 board_clock(u32 tag, u32 clock, u32 value) {                            /* a
 }
 /* Called about once a second whatever XNU does. When nothing has been printed for a while, say where the CPU is. */
 void board_tick(Frame *f) {
-    u64 hz = RD(cntfrq_el0), idle = RD(cntpct_el0) - quiet_since; static u32 said;
+    u64 hz = timer_hz, idle = RD(cntpct_el0) - quiet_since; static u32 said;
     if (idle > 25 * hz && !quiet_said) {
         if (said++ < 20) { LOG("\n[mon] quiet for 25 s"); logkv("pc", f->elr); logkv("lr", f->x[30]); logkv("spsr", f->spsr); logkv("sp", RD(sp_el1)); logkv("tpidr", RD(tpidr_el1)); { extern u64 emul_count[4]; LOG("\n[mon] emulated"); logkv("user-atomics", emul_count[0]); logkv("user-crypto", emul_count[1]); logkv("kernel-atomics", emul_count[2]); logkv("kernel-crypto", emul_count[3]); extern u64 tramp_stats[3]; logkv("trampolines", tramp_stats[0]); logkv("pages", tramp_stats[1]); logkv("no-room", tramp_stats[2]); extern void emul_hot_report(void); emul_hot_report(); } vdisk_debug(); LOG("\n"); }
         quiet_said = 1; return;
@@ -296,7 +308,7 @@ void board_halt(void) {
     con_lock = 0; con_show(1); LOG("[mon] Stopped.\n");
     for (tries = 0; tries < 2;) { save(1); if (saved) for (;;) __asm__ volatile("wfe"); }
     LOG("[mon] The log is not on the stick. Photograph this screen; in 25 s the whole log follows, page by page: film it.\n");
-    u64 hz = RD(cntfrq_el0), t = RD(cntpct_el0); while (RD(cntpct_el0) - t < 25 * hz) __asm__ volatile("yield");
+    u64 hz = timer_hz, t = RD(cntpct_el0); while (RD(cntpct_el0) - t < 25 * hz) __asm__ volatile("yield");
     for (;;) pager(hz);
 }
 void board_watch(u8 c) {                                                     /* XNU's early panics end here, without a reset call */

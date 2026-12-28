@@ -40,8 +40,12 @@ void gic_init_cpu(u32 c) {
     MMIO(GICC + 4) = 0xff; MMIO(GICC + 8) = 0;
     MMIO(GICC) = 7 | 3 << 9;           /* both groups (the view decides which exist), AckCtl, split EOI/deactivate */
     vc[c].head = vc[c].tail = vc[c].active = vc[c].fiq = vc[c].fiq_active = 0;
-    WR(cnthctl_el2, 3); WR(cntvoff_el2, 0);
-    WR(cnthp_tval_el2, RD(cntfrq_el0) / 100); WR(cnthp_ctl_el2, 1);            /* every core: prof.c samples on it */
+    /* macOS's clock starts at 0 when its kernel does, as after iBoot: the virtual counter is offset by the time the Pi and
+     * this monitor took to get here. With the counter of power-on, the kernel set its boot time that much after the zero of
+     * its clock, and every timer of an app that mixes the two (WallpaperAgent's) went off at once: no wallpaper. */
+    static u64 voff; if (c == 0) voff = RD(cntpct_el0);
+    WR(cnthctl_el2, 3); WR(cntvoff_el2, voff);
+    WR(cnthp_tval_el2, timer_hz / 100); WR(cnthp_ctl_el2, 1);            /* every core: prof.c samples on it */
 }
 void gic_irq(Frame *f) {
     u32 c = cpuid(); int beat = 0;
@@ -49,7 +53,7 @@ void gic_irq(Frame *f) {
         u32 iar = MMIO(GICC + 0xc), id = iar & 0x3ff;
         if (id >= 1020) break;
         MMIO(GICC + 0x10) = iar;
-        if (id == HEART) { WR(cnthp_tval_el2, RD(cntfrq_el0) / 100); ISB(); MMIO(GICC + 0x1000) = iar; beat = 1; }
+        if (id == HEART) { WR(cnthp_tval_el2, timer_hz / 100); ISB(); MMIO(GICC + 0x1000) = iar; beat = 1; }
         else if (id == TIMER) vc[c].fiq = 1;
         else { if (id < 16) sgi_got[c]++; vc[c].q[vc[c].tail % QLEN] = iar; vc[c].tail++; }
     }
@@ -132,7 +136,7 @@ int gic_mmio(u64 ipa, int write, u64 *v) {
     if (o >= 0x1e0000 && o < 0x1e1000) { if (!write) *v = (o & 0xfff) == 8 ? 1u << 31 | VIRT << 16 | 32 : 0; else if ((o & 0xfff) == 0x40) gic_msi(val); return 1; }   /* GICv2m MSI frame */
     if (o >= 0x1f0000 && o < 0x1f1000) {                       /* PL031 clock: the Pi has none; seconds since the build */
         u32 r = o & 0xfff; static const u8 id[8] = {0x31, 0x10, 0x04, 0, 0x0d, 0xf0, 0x05, 0xb1};
-        if (!write) *v = r == 0 ? build_epoch + RD(cntpct_el0) / RD(cntfrq_el0) : r == 0xc ? 1 : r >= 0xfe0 ? id[(r - 0xfe0) / 4] : 0;
+        if (!write) *v = r == 0 ? build_epoch + RD(cntpct_el0) / timer_hz : r == 0xc ? 1 : r >= 0xfe0 ? id[(r - 0xfe0) / 4] : 0;
         return 1;
     }
     return 0;

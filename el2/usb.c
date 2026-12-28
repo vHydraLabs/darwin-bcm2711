@@ -16,7 +16,7 @@ typedef struct { Dev *d; u32 ep, kind, iface, len, ival, bad, fails; Ring r; u8 
 static Hid hids[6]; static u32 nhid; static u64 reports;
 static int hid_done(const Trb *v);
 
-static u64 ms(void) { return RD(cntpct_el0) / (RD(cntfrq_el0) / 1000); }
+static u64 ms(void) { return RD(cntpct_el0) / (timer_hz / 1000); }
 static void wait_ms(u32 n) { u64 t = ms(); while (ms() - t <= n) __asm__ volatile("yield"); }
 #define UNTIL(cond, n) ({ u64 _t = ms(); int _ok; while (!(_ok = !!(cond)) && ms() - _t <= (n)); _ok || (cond); })
 #define SY() __asm__ volatile("dsb sy" ::: "memory")
@@ -334,7 +334,7 @@ int usb_start(u64 base) {
 int usb_write(const u8 *log, u32 len) {
     u32 per = spc * 512, c = logclus, done = 0; u8 *out = buf + 0x8000;                              /* bounce buffer, at most 16 KiB at a time */
     char head[] = "malum-pi4 log 0000000000\n"; const u32 hn = sizeof head - 1; u32 room = logsize - hn, skip = 0, keep = len;
-    for (u64 t = build_epoch + RD(cntpct_el0) / RD(cntfrq_el0), k = 23; k >= 14; k--, t /= 10) head[k] = '0' + t % 10;
+    for (u64 t = build_epoch + RD(cntpct_el0) / timer_hz, k = 23; k >= 14; k--, t /= 10) head[k] = '0' + t % 10;
     if (len > room) { keep = room / 4; skip = len - room; }                                          /* the start and the end matter most */
     while (done < logsize && c >= 2 && c < 0x0ffffff8) {
         for (u32 o = 0; o < per && done < logsize;) {

@@ -15,7 +15,7 @@ void putch(char c); void puts_(const char *s); void hex(u64 v); void logkv(const
 extern volatile u32 probing;
 void lock(void); void unlock(void); void io_lock(void); void io_unlock(void); int io_trylock(void);
 /* board.c */
-extern u64 fb_base, fb_size, build_epoch; extern u32 fb_w, fb_h, fb_pitch; void board_early(void); void con_show(int on); void con_start(void); void con_putc(u8 c); int board_unpack(void); int board_xhci_firmware(void);
+extern u64 fb_base, fb_size, build_epoch, timer_hz; extern u32 fb_w, fb_h, fb_pitch; void board_early(void); void con_show(int on); void con_start(void); void con_putc(u8 c); int board_unpack(void); int board_xhci_firmware(void);
 int usb_save(const u8 *log, u32 len);
 /* usb.c, vdisk.c */
 u64 usb_disk(void); int usb_rw(int write, u64 sector, u64 pa, u32 n); int usb_flush(void); u8 *usb_buf(void); void copy64(u64 d, u64 s, u32 n); int usb_rw_buf(int write, u64 sector, u32 n);

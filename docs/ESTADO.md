@@ -261,3 +261,24 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
 - Apagados además (tools/light.py): mobileassetd y thermalmonitord (siempre activos, KeepAlive), thermald y los
   servicios de cámaras (cmio). En QEMU el Dock apareció a los 320 s en vez de 350 s; escritorio, Finder y Terminal
   bien.
+
+## 28/12: el fondo de pantalla aparece
+
+- La causa del fondo amarillo (el "fondo de error" de macOS): el código Swift de macOS pasa de nanosegundos a ticks del
+  reloj del procesador como si ese reloj fuera de 24 MHz, como en los chips de Apple (en `swift_task_enqueueGlobalWithDeadline`
+  la cuenta 3/125 está fija), sin mirar el device tree. El de la Pi iba a 54 MHz: cada espera de Swift (`Task.sleep`,
+  los "watchdogs" de WallpaperAgent) vencía al instante. WallpaperAgent descartaba la imagen ya dibujada por "tiempo
+  agotado" (WallpaperExtensionError 3 = `timedout`) y caía al video (que no hay) y de ahí al fondo amarillo.
+- Arreglo: el monitor pone el contador de la Pi a 24 MHz antes de arrancar macOS (`el2/board.c`, `timer_24mhz`): el
+  contador sale del cristal de 54 MHz por un divisor (registro 0xff800008, el firmware lo deja en 1:1); 2^31·24/54 lo
+  deja en 24 MHz. Después mide la velocidad real contra el timer de 1 MHz y la usa para sus propias cuentas; el LOG.TXT
+  la muestra en `hz=` (0x16e3600 = 24 MHz). El device tree dice 24 MHz (`pack.py --freq`). En la Pi, el registro
+  `CNTFRQ_EL0` sigue diciendo 54 MHz (sólo lo puede cambiar el firmware); macOS usa el device tree.
+- También: el reloj virtual de macOS empieza en 0 cuando arranca el monitor (`el2/gic.c`, `cntvoff`), como después de
+  iBoot.
+- `tools/light.py` escribe el `Index.plist` del fondo con la forma que usa macOS 15 (la imagen en `Files`, relleno y
+  color de fondo), copiada de lo que escribe el propio macOS al elegir una imagen.
+- Probado en QEMU: los watchdogs ya no vencen al instante y la imagen se crea. En QEMU (75 veces más lento) el primer
+  arranque tarda más de un minuto en dibujar la imagen de 3840x2160 y macOS lo corta; desde el segundo arranque usa la
+  copia chica guardada y el fondo aparece (captura del escritorio con el bosque). En la Pi debería salir desde el primero.
+- Falta ver en la Pi: que el LOG.TXT diga `hz=0x16e3600` (si dice otra cosa, el divisor no tomó).
