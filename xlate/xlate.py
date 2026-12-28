@@ -188,6 +188,7 @@ def main():
         got, = struct.unpack_from("<I", kc, at - KC_VA)
         if got != old: raise SystemExit(f"{what}: found {got:#010x} at {at:#x}, expected {old:#010x} (not 24G90?)")
         struct.pack_into(f"<{len(new)}I", kc, at - KC_VA, *new)
+    keyboard_driver(kc)
     text = array.array("I", bytes(kc[fo:fo + fz])); assert text.itemsize == 4
     uniq = sorted(set(text))
     bad = known_undecodable(uniq)
@@ -240,6 +241,19 @@ def main():
     (a.outdir / "skipped.txt").write_text("".join(f"{k:#x} {v:#010x}\n" for k, v in skipped.items()))
     print(f"vectors {vb:#x} first={first:#010x}\n{cnt}\nstubs {len(stubs)} bytes at {stub_va:#x}, hvc table {len(table)}")
     print("hvc by top byte", {hex(k): v for k, v in sorted(census.items())})
+
+def keyboard_driver(kc):
+    """Lets Apple's keyboard driver take the virtio keyboard. That driver (AppleUserHIDDrivers' "HID Keyboard Driver", a
+    dext) only matches HID interfaces that have HIDDefaultBehavior, which Apple's USB HID personalities set and the virtio
+    keyboard's does not: its interface got no driver and no key reached macOS (the mouse is taken by the generic
+    personality, which does not ask for it). Same-length edit of the kernel's driver list: IOPersonalityPublisher, which
+    only names the kext, becomes HIDDefaultBehavior = "" in the AppleVirtIOInputKeyboard personality."""
+    name = b"<key>AppleVirtIOInputKeyboard</key>"; old = b"<key>IOPersonalityPublisher</key>\n\t\t\t\t\t<string>com.apple.driver.AppleVirtIO</string>"
+    i = kc.find(name)
+    if i < 0 or kc.find(name, i + 1) >= 0: raise SystemExit("the keyboard's driver entry is not where 24G90 has it")
+    j = kc.find(old, i, i + 600)
+    if j < 0: raise SystemExit("the keyboard's driver entry is not as 24G90 has it")
+    new = b"<key>HIDDefaultBehavior</key>\n\t\t\t\t\t<string></string>"; kc[j:j + len(old)] = new + b" " * (len(old) - len(new))
 
 def add_gpu(kc, stub_va, stubs):
     """gpu/kext: Malum's V3D driver, linked for a fixed place in the stub area (gpu/kext/build.sh), started from bsd_init.

@@ -211,10 +211,9 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
 - **Probado con el mouse:** el menú Apple abre; "Acerca de esta Mac" abre en ~90 s (macOS 15.6.1, 1,98 GB);
   "Más información…" abre Ajustes del Sistema en ~4 min la primera vez, con la pantalla "Pi HDMI Display 1152x648".
   El Centro de notificaciones abre con sus widgets.
-- **El teclado no llega a las aplicaciones.** El monitor entrega todas las teclas (en QEMU, 122 de 122: `nkeys`,
-  `khead` y `ktail` del monitor) y el driver de macOS las toma, pero ninguna aplicación las recibe (Cmd+Espacio, Esc,
-  Cmd+N, Cmd+F, escribir en Ajustes). Solo el mouse tiene su `AppleUserHIDEventDriver` en el log del kernel; el
-  teclado no. Es lo próximo.
+- **El teclado no llegaba a las aplicaciones** (resuelto el 28/12, ver abajo). El monitor entregaba todas las teclas
+  (en QEMU, 122 de 122: `nkeys`, `khead` y `ktail` del monitor) y el driver de macOS las tomaba, pero ninguna
+  aplicación las recibía.
 - En el disco de prueba de QEMU están todas las aplicaciones de Apple, y sus widgets (Bolsa, Calendario, Podcasts,
   Fotos, Casa…) se llevan casi todo el procesador al abrir "Escritorio y Dock". El disco de `--completo` borra esas
   aplicaciones, y sus widgets van dentro de ellas.
@@ -230,3 +229,19 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
   descifrada, también se descifra mientras baja.
 - Probado en Linux: la clave de `aea` sale de los primeros 64 KiB pedidos por rango a Apple, y la imagen se arma bien
   desde un flujo (y se detiene si el flujo llega corto). Falta probarlo en un Mac: que `aea decrypt` lea de un pipe.
+
+## 28/12: el teclado anda
+
+- La causa: el driver de teclados de Apple (la personalidad "HID Keyboard Driver" del dext AppleUserHIDDrivers) sólo
+  toma interfaces HID que tienen la propiedad `HIDDefaultBehavior`, que ponen las personalidades USB de Apple y no la
+  del teclado virtio. La interfaz del teclado quedaba sin driver (visto con `ioreg` y `hidutil list` desde un servicio
+  de prueba en el disco de QEMU). El mouse sí anda porque lo toma la personalidad genérica, que no la pide.
+- Arreglo: `xlate/xlate.py` (`keyboard_driver`) cambia, en la lista de drivers del kernel, la clave
+  `IOPersonalityPublisher` de la personalidad AppleVirtIOInputKeyboard por `HIDDefaultBehavior = ""`, con el mismo
+  largo. Se aplica al armar el arranque (`build.sh`, también `--actualizar`).
+- Probado en QEMU: el log muestra `AppleVirtIOInputKeyboard ... open by AppleUserHIDEventDriver`. Cmd+Q cierra Ajustes,
+  Cmd+Espacio abre Spotlight y se escribe en él, Cmd+Shift+U abre Utilidades en Finder, escribir "term" elige Terminal
+  y Cmd+O lo abre.
+- Spotlight no encuentra aplicaciones: la versión liviana apaga su índice (`metadata.mds`). Para abrir apps: Launchpad,
+  el Dock o Finder.
+- Una prueba que no era la causa: con `IOMatchDefer` el teclado se creó después de kernelmanagerd y siguió sin driver.
