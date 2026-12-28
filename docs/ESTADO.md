@@ -219,3 +219,14 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
   Fotos, Casa…) se llevan casi todo el procesador al abrir "Escritorio y Dock". El disco de `--completo` borra esas
   aplicaciones, y sus widgets van dentro de ellas.
 - macOS ve 1,98 GB: es el límite de 2 GB de arriba (por encima de 0xC0000000 está el PCIe virtual).
+
+## 28/12: armar el pendrive con poco lugar en el Mac
+
+- `build.sh --completo` pedía 40 GB: guardaba a la vez la descarga cifrada, el sistema descifrado (11,7 GB), el
+  cryptex y la imagen del disco. Ahora, si no alcanzan y el sistema no está ya bajado, pide 26 GB (46 con `--imagen`):
+  el sistema de Apple va de la descarga, descifrado por `aea` en el camino, directo a la imagen del disco, sin
+  guardarse (`disk.py fetch-lean` y `disk.py image`). Su SHA-256 se comprueba mientras se copia; si la descarga se
+  corta, hay que volver a correr el comando y se baja de nuevo. El cryptex, si no entran la copia cifrada y la
+  descifrada, también se descifra mientras baja.
+- Probado en Linux: la clave de `aea` sale de los primeros 64 KiB pedidos por rango a Apple, y la imagen se arma bien
+  desde un flujo (y se detiene si el flujo llega corto). Falta probarlo en un Mac: que `aea decrypt` lea de un pipe.

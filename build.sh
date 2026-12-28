@@ -18,14 +18,15 @@ metal() {
 }
 
 completo() {
-    local modo=pendrive disco tam lugar libre D=downloads/sistema O=build/completo
+    local modo=pendrive disco tam lugar libre poco liviano= bajar=fetch D=downloads/sistema O=build/completo
     [ "$1" = --imagen ] && modo=imagen
     [ "$(uname)" = Darwin ] || { echo "El pendrive con macOS completo se arma en un Mac: usa las herramientas de disco de macOS."; exit 1; }
     cat <<EOF
 
 == macOS 15.6.1 completo para la Raspberry Pi 4 ==
 Descarga unos 15 GB de Apple, arma el disco y lo graba. Tarda entre media hora y una hora y media, según internet
-y el pendrive. Necesita unos 40 GB libres en este Mac$([ $modo = imagen ] && echo " (60 GB con --imagen)").
+y el pendrive. Necesita unos 40 GB libres en este Mac$([ $modo = imagen ] && echo " (60 GB con --imagen)"), o 26 GB si el sistema de
+Apple se baja directo al disco sin guardarlo (lo elige solo cuando falta lugar).
 Va a pedir la contraseña de este Mac (para armar el disco y para grabar el pendrive). Si macOS pregunta si Terminal
 puede acceder a un volumen, decí que sí. No cierres esta ventana ni la tapa del Mac hasta que diga "Listo".
 
@@ -34,7 +35,14 @@ EOF
     lugar=$(df -k . | awk 'NR == 2 { print int($4 / 1048576) }')
     [ -f $D/system.img.ok ] && [ -f $D/cryptex.img.ok ] && libre=22 || libre=40
     [ $modo = imagen ] && libre=$((libre + 20))
-    [ "$lugar" -ge $libre ] || { echo "Hay $lugar GB libres y hacen falta $libre GB. Liberá espacio y volvé a correr el mismo comando."; exit 1; }
+    if [ "$lugar" -lt $libre ] && [ ! -f $D/system.img.ok ]; then
+        # Poco lugar: el sistema de Apple (11,7 GB) va de la descarga directo al disco, sin guardarse en este Mac.
+        poco=26; [ $modo = imagen ] && poco=46
+        [ "$lugar" -ge $poco ] || { echo "Hay $lugar GB libres y hacen falta $poco GB (con todo: $libre GB). Liberá espacio y volvé a correr el mismo comando."; exit 1; }
+        liviano=1; bajar=fetch-lean
+        echo "Hay $lugar GB libres: alcanza bajando el sistema de Apple directo al disco, sin guardarlo. Si algo falla, la próxima vez se baja de nuevo."
+    fi
+    [ "$lugar" -ge $libre ] || [ -n "$liviano" ] || { echo "Hay $lugar GB libres y hacen falta $libre GB. Liberá espacio y volvé a correr el mismo comando."; exit 1; }
     caffeinate -i -w $$ &                               # que el Mac no se duerma mientras trabaja
 
     if [ $modo = pendrive ]; then
@@ -44,7 +52,7 @@ EOF
     fi
 
     echo; echo "== 1/4: Descargando el sistema de los servidores de Apple (unos 15 GB; si se corta, volvé a correr el comando) =="
-    "$PY" tools/disk.py fetch $D
+    "$PY" tools/disk.py $bajar $D
     metal
 
     echo; echo "== 2/4: Armando los archivos de arranque =="

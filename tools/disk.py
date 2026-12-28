@@ -3,6 +3,8 @@
 
   disk.py fetch DIR                       download and decrypt Apple's System and SystemOS cryptex images, and their trust
                                           caches, into DIR (about 18 GB; as yourself, not root)
+  disk.py fetch-lean DIR                  the same without the System image, which `image` then takes straight from Apple
+                                          (about 6 GB): for a Mac with little room
   sudo disk.py image DIR IMAGE BYTES      build IMAGE, the disk macOS sees, BYTES long (a sparse file; on a Mac only)
   disk.py uuid [IMAGE]                    the System volume's UUID, for pack.py --disk (of IMAGE, or the one image makes)
 
@@ -23,7 +25,7 @@ manager and checkpoints, and the Linux driver that did it here calls its write s
 itself (hdiutil, diskutil, ditto), which is what ProjectMalum's installer does for its own macOS disks. Python does only
 what macOS will not: the partition table, the two small containers (from TEMPLATES), the volume group and a final check.
 SIP does not stop root from changing files on a disk image that is not the running system."""
-import base64, fnmatch, hashlib, os, plistlib, re, struct, subprocess, sys, tempfile, time, uuid, zlib
+import base64, fnmatch, hashlib, os, plistlib, re, shutil, struct, subprocess, sys, tempfile, time, uuid, zlib
 from pathlib import Path
 HERE = Path(__file__).resolve().parent; sys.path.insert(0, str(HERE))
 B, MiB = 4096, 1 << 20
@@ -88,7 +90,25 @@ def sha256(path):
         for b in iter(lambda: f.read(8 * MiB), b""): h.update(b)
     return h.hexdigest()
 
-def fetch(d):
+def where(member):
+    """(start, size) of an image's encrypted bytes in the IPSW."""
+    import fetch as F
+    m, csz, off = F.directory()[member]; assert m == 0, "stored, not compressed"
+    h = F.rng(off, off + 29); return off + 30 + u16(h, 26) + u16(h, 28), csz
+
+def decrypting(member):
+    """Apple's image, downloaded and decrypted on the way, as a pipe: nothing is kept but what reads it (Mac only). Gives
+    (decrypted stream, wait), wait() being 0 when both curl and aea ended well. A cut connection means starting over."""
+    import fetch as F, aeakey
+    start, csz = where(member); k = aeakey.key(F.rng(start, start + (1 << 16) - 1))
+    c = subprocess.Popen(["curl", "-fsS", "--retry", "5", "-r", f"{start}-{start + csz - 1}", F.IPSW], stdout=subprocess.PIPE)
+    a = subprocess.Popen(["/usr/bin/aea", "decrypt", "-key-value", "base64:" + base64.b64encode(k).decode()], stdin=c.stdout, stdout=subprocess.PIPE)
+    c.stdout.close()
+    return a.stdout, lambda: (a.wait(), c.wait()) != (0, 0)
+
+def room(d): return shutil.disk_usage(d).free
+
+def fetch(d, lean=False):
     import fetch as F, aeakey
     d.mkdir(parents=True, exist_ok=True); z = None
     for name, (member, digest) in TRUST.items():
@@ -99,9 +119,19 @@ def fetch(d):
     for name, (member, size, digest) in IMAGES.items():
         out, ok = d / name, d / (name + ".ok")
         if out.exists() and ok.exists() and ok.read_text().strip() == digest: say(f"{name}: ya está"); continue
+        if lean and name == "system.img": say("system.img: no se guarda (poco lugar); se copia de Apple directo al disco al armarlo"); continue
         z = z or F.directory(); m, csz, off = z[member]; assert m == 0, "stored, not compressed"
         h = F.rng(off, off + 29); start = off + 30 + u16(h, 26) + u16(h, 28)
-        if sys.platform == "darwin":
+        if sys.platform == "darwin" and room(d) < csz + size + (2 << 30) and not (d / (name + ".aea")).exists():
+            # Not room for both the encrypted and the decrypted image: decrypt while downloading, without resuming.
+            say(f"Descargando y descifrando {name} ({csz / 1e9:.1f} GB) de los servidores de Apple (poco lugar: si se corta, empieza de nuevo)...")
+            for attempt in range(3):
+                stream, failed = decrypting(member)
+                with open(out, "wb") as o: shutil.copyfileobj(stream, o, 16 * MiB)
+                if not failed() and out.stat().st_size == size: break
+                out.unlink(missing_ok=True); say("  se cortó; empiezo de nuevo..."); time.sleep(30)
+            else: stop(f"no se pudo descargar {name}. Revisá la conexión a internet y volvé a correr el mismo comando.")
+        elif sys.platform == "darwin":
             enc = d / (name + ".aea")
             say(f"Descargando {member} ({csz / 1e9:.1f} GB) de los servidores de Apple...")
             download(F.IPSW, start, csz, enc)
@@ -116,7 +146,7 @@ def fetch(d):
         if out.stat().st_size != size or sha256(out) != digest:
             out.unlink(); stop(f"{name} no salió bien. Volvé a correr el comando.")
         ok.write_text(digest + "\n")
-        if sys.platform == "darwin": enc.unlink()
+        if sys.platform == "darwin" and (d / (name + ".aea")).exists(): enc.unlink()
 
 # --- the parts of the image made in Python ---------------------------------------------------------------------------
 def guid(s): return uuid.UUID(s).bytes_le
@@ -141,8 +171,9 @@ def layout(size):
     return [(APFS_TYPE, 2048, end - 1, "Macintosh HD", None)] + out
 
 def create(img, size, system):
-    """The image before macOS touches it: the partition table, Apple's System container, the two small containers."""
-    s = Path(system).stat().st_size; parts = layout(size)
+    """The image before macOS touches it: the partition table, Apple's System container, the two small containers.
+    system: Apple's System image, a file or (with little room) a stream straight from Apple; its SHA-256 is checked here."""
+    member, s, digest = IMAGES["system.img"]; parts = layout(size); h = hashlib.sha256()
     if s > (parts[0][2] - parts[0][1] + 1) * 512: stop("el pendrive es muy chico")
     with open(img, "wb") as f:
         # Macintosh HD starts as big as Apple's container and the space after it is left free: "diskutil apfs
@@ -150,10 +181,11 @@ def create(img, size, system):
         first = parts[0][1]; table = [(parts[0][0], first, first + (s + MiB - 1) // MiB * (MiB // 512) - 1, parts[0][3])] + [p[:4] for p in parts[1:]]
         f.truncate(size); gpt(f, size // 512, table)
         f.seek(parts[0][1] * 512); done = 0
-        with open(system, "rb") as i:
+        with (open(system, "rb") if isinstance(system, (str, Path)) else system) as i:
             for b in iter(lambda: i.read(16 * MiB), b""):       # every block, zeros too: the image is sparse, the stick is not blank
-                f.write(b); done += len(b)
-                if done % (2 << 30) < 16 * MiB: say(f"  {done >> 30} de {s >> 30} GB")
+                f.write(b); h.update(b); done += len(b)
+                if done // (2 << 30) != (done - len(b)) // (2 << 30): say(f"  {done >> 30} de {s >> 30} GB")
+        if done != s or h.hexdigest() != digest: stop("el sistema de Apple no llegó bien (se cortó la descarga o el archivo está dañado). Volvé a correr el comando.")
         for t, a, b, name, blob in parts[1:]:
             f.seek(a * 512); f.write(bytes(32 * MiB)); raw = zlib.decompress(base64.b64decode(blob))
             for p in range(0, len(raw), 4 + B): f.seek(a * 512 + u32(raw, p) * B); f.write(raw[p + 4:p + 4 + B])
@@ -274,11 +306,17 @@ def rm(*paths):
 
 def build(d, img, size, boot_uuid=SYSTEM_UUID):
     if sys.platform != "darwin" or os.geteuid(): stop("esto corre en un Mac, con sudo")
-    for name, (member, n, digest) in IMAGES.items():
-        if not (d / (name + ".ok")).exists(): stop(f"falta {d / name}: primero disk.py fetch")
+    if not (d / "cryptex.img.ok").exists(): stop(f"falta {d / 'cryptex.img'}: primero disk.py fetch")
     os.umask(0o022); img = Path(img); img.unlink(missing_ok=True)
-    say(f"Armando el disco ({size / 1e9:.0f} GB, la mayor parte vacía): copiando el sistema de Apple...")
-    create(img, size, d / "system.img")
+    if (d / "system.img.ok").exists():
+        say(f"Armando el disco ({size / 1e9:.0f} GB, la mayor parte vacía): copiando el sistema de Apple...")
+        create(img, size, d / "system.img")
+    else:                                                         # fetch-lean: from Apple straight into the image
+        say(f"Armando el disco ({size / 1e9:.0f} GB, la mayor parte vacía): descargando el sistema de Apple directo al disco (11,7 GB)...")
+        stream, failed = decrypting(IMAGES["system.img"][0])
+        try: create(img, size, stream)
+        finally:
+            if failed(): stop("la descarga del sistema se cortó. Volvé a correr el mismo comando.")
     if system_uuid(img) != boot_uuid: stop("el sistema de Apple no es el esperado")
     root = Path(tempfile.mkdtemp(prefix="malum-pi4-")); disk = cx = None
     try:
@@ -355,6 +393,7 @@ def finish(img):
 def main():
     a = sys.argv[1:]
     if a[:1] == ["fetch"] and len(a) == 2: fetch(Path(a[1]))
+    elif a[:1] == ["fetch-lean"] and len(a) == 2: fetch(Path(a[1]), lean=True)
     elif a[:1] == ["image"] and len(a) == 4:
         try: build(Path(a[1]), a[2], int(a[3]) // MiB * MiB)
         except BaseException: Path(a[2]).unlink(missing_ok=True); raise      # a half-made disk only takes up room
