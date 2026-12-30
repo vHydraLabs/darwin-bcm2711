@@ -282,3 +282,16 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
   arranque tarda más de un minuto en dibujar la imagen de 3840x2160 y macOS lo corta; desde el segundo arranque usa la
   copia chica guardada y el fondo aparece (captura del escritorio con el bosque). En la Pi debería salir desde el primero.
 - Falta ver en la Pi: que el LOG.TXT diga `hz=0x16e3600` (si dice otra cosa, el divisor no tomó).
+
+## 29/12: medir los cuadros por segundo en la Pi
+
+- El LOG.TXT tiene ahora, cada minuto, `dsp: fps average X.Y best second N`: cuadros que cambiaron la pantalla por
+  segundo, en promedio y en el mejor segundo del minuto. macOS sólo dibuja cuando algo cambia (mover una ventana,
+  abrir Launchpad): para medir hay que mover cosas durante un minuto. El puntero no cuenta: se dibuja aparte.
+- El tiempo de copia (`copy ... us`) se calculaba con el contador a 54 MHz; ahora usa 24 MHz.
+- El tope de la pantalla es ~60 cuadros (un cuadro cada 16 ms). Lo que limita es el procesador: WindowServer dibuja
+  todo con la CPU (sin GPU) y el monitor se lleva parte (en QEMU ~23 %: tablas de páginas, porque el A72 no tiene las
+  páginas de 16 KB de macOS). La GPU (V3D) está conectada pero nunca se probó en la Pi.
+- En QEMU (que no sirve para medir la Pi): 0,5-1 cuadros por segundo de promedio, 6-10 en el mejor segundo.
+- En QEMU el fondo a veces sale amarillo: el primer dibujo de la imagen tarda más de un minuto y macOS lo corta. En la
+  Pi, unas 15 veces más rápida que QEMU, no debería pasar.

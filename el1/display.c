@@ -52,6 +52,7 @@ typedef struct {
     struct { void *md; u8 *va; u32 used; } map[MAPS]; u32 clock; void *maps[MAPS];
     u32 changed, ticks, frames0, changed_all;               /* for the log: what reached the screen */
     u32 real, real0; u64 swap_t, swap_max;                  /* frames that changed a pixel; time spent copying them */
+    u32 sec0, best;                                         /* real frames at the start of this second; most in one second this minute */
     /* The copy of a frame runs in a thread call, not in WindowServer's call: WindowServer draws the next frame meanwhile.
      * lock: held while the copy or the cursor touch the screen; copying: a copy is queued or running. */
     void *lock, *call; u32 copying; const u8 *p_src; u32 p_w, p_h, p_fmt; u64 p_row;
@@ -216,11 +217,14 @@ u64 dsp_cursor(void *d, void *surf, s32 x, s32 y) {
 /* Replaces the block of the 16 ms timer that swap_begin_gated() keeps armed: finish the frame shown by dsp_swap(), start the next. */
 void dsp_tick(void *block) {
     void *d = PTR(block, 32); State *s = state(d);
-    if (++s->ticks % 3750 == 0) {
-        /* frames: swaps; changed: those that changed at least one pixel (the real ones); copy: microseconds per swap (54 MHz counter) */
+    if (++s->ticks % 62 == 0) { u32 k = s->real - s->sec0; if (k > s->best) s->best = k; s->sec0 = s->real; }   /* 62 ticks of 16 ms: about a second */
+    if (s->ticks % 3750 == 0) {
+        /* frames: swaps; changed: those that changed at least one pixel (the real ones); copy: microseconds per swap (the counter runs at 24 MHz: el2/board.c) */
         u32 n = s->frames - s->frames0;
-        say("dsp: last minute: %u frames, %u changed, copy %u us average %u us longest\n", n, s->real - s->real0, n ? (u32)(s->swap_t / n / 54) : 0, (u32)(s->swap_max / 54), 0);
-        s->frames0 = s->frames; s->real0 = s->real; s->swap_t = s->swap_max = 0;
+        /* fps: frames that changed the screen, per second, on average over the minute and in its best second */
+        say("dsp: last minute: %u frames, %u changed, copy %u us average %u us longest\n", n, s->real - s->real0, n ? (u32)(s->swap_t / n / 24) : 0, (u32)(s->swap_max / 24), 0);
+        say("dsp: fps average %u.%u best second %u\n", (s->real - s->real0) / 60, (s->real - s->real0) % 60 / 6, s->best, 0, 0);
+        s->frames0 = s->frames; s->real0 = s->real; s->swap_t = s->swap_max = 0; s->best = 0;
     }
     if (s->busy && !__atomic_load_n(&s->copying, __ATOMIC_ACQUIRE)) { s->busy = 0; CALL(void, VT(d, 407), void *)(d); }
     CALL(void, VT(d, 402), void *)(d);
