@@ -320,3 +320,15 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
   arma el disco con un servicio que escribe `wsair` en `/private/tmp/malum_off` en cada arranque. Así solo dibujan los
   caminos escritos a mano del plug-in, sin los shaders de Core Animation compilados para la GPU. Si los campos salen
   redondos, la falla está en esos shaders; si siguen con puntas, en cómo el plug-in lee las formas de macOS 15.
+
+## 31/12: sin GPU llega al escritorio en la Pi; el mouse
+
+- `GPU=0`: Dock y Finder a los 244 s, fondo a los 440 s. El teclado Habit (1c4f:0084) ahora aparece. Llegaron unos 3000
+  movimientos del mouse Razer (1532:00b0), pero en pantalla la flecha no se movía. El Razer manda 1000 informes por
+  segundo y cada uno era una interrupción para el driver HID de macOS. Ahora sale como mucho uno por cada lectura del USB
+  (unas 100 por segundo), con el movimiento sumado. El LOG cuenta `mouse-sent`, `mouse-irq`, el movimiento que espera y
+  los buffers libres del mouse.
+- Un primer intento mandaba el mouse desde cada lectura del USB aunque no hubiera informes, y en QEMU macOS se colgaba
+  (fallas en diskarbitrationd y lsd, y un panic). Revisar la cola de virtio desde la interrupción del reloj, sin informes
+  de por medio, no es seguro. Ahora solo se hace cuando llega un informe, como antes.
+- Probado en QEMU: no se cuelga, los movimientos llegan a macOS (`mouse-sent` igual a los informes) y la flecha se mueve.

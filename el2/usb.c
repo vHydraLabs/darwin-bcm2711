@@ -232,6 +232,7 @@ static int hid(Dev *d, u32 total) {
  * or a transfer gone bad). */
 void usb_poll(void) {
     Trb v; if (!nhid) return;
+    { void vinput_poll_start(void); vinput_poll_start(); }
     while (next_event(&v)) if ((v.d >> 10 & 63) == 32) hid_done(&v);
     for (u32 i = 0; i < nhid; i++) {
         Hid *h = &hids[i]; if (!h->bad) continue;

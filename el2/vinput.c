@@ -22,7 +22,7 @@ static const u16 button[3] = {0x110, 0x112, 0x111};          /* Apple's driver p
 static struct { u8 sel, sub; u16 seen; u32 again; } st[NVDEV];
 static u16 keys[64]; static u32 khead, ktail;                               /* key changes macOS has not had: code | down << 15 */
 static s32 mdx, mdy, mwheel; static u8 mbtn, msent;
-static u64 nkeys, nmoves, lost, leds;
+static u64 nkeys, nmoves, lost, leds, nsent, nirq; static int flushed;
 
 static void give(Vq *q, u16 type, u16 code, s32 value) {
     u64 a; u32 len, fl, head = vq_next(q, &a, &len, &fl), ev[2] = {type | (u32)code << 16, (u32)value};
@@ -45,9 +45,9 @@ static void flush_mouse(void) {
         if (mdx) give(q, EV_REL, 0, part(&mdx));
         if (mdy) give(q, EV_REL, 1, part(&mdy));
         if (mwheel) give(q, EV_REL, 8, part(&mwheel));
-        give(q, EV_SYN, 0, 0); msent = mbtn; any = 1;
+        give(q, EV_SYN, 0, 0); msent = mbtn; any = 1; nsent++;
     }
-    if (any) vq_interrupt(VD_MOUSE, q);
+    if (any) { vq_interrupt(VD_MOUSE, q); nirq++; }
 }
 static void key(u32 code, u32 down) {
     if (!code || !vq_get(VD_KEYBOARD, 0)) return;
@@ -78,8 +78,12 @@ void vinput_mouse(const u8 *r, u32 n) {
     if (mdx > 30000 || mdx < -30000) mdx = mdx > 0 ? 30000 : -30000;
     if (mdy > 30000 || mdy < -30000) mdy = mdy > 0 ? 30000 : -30000;
     if (mwheel > 1000 || mwheel < -1000) mwheel = 0;
-    nmoves++; flush_mouse();
+    nmoves++;
+    /* At most one delivery per USB poll (about 100 a second): a gaming mouse reports 1000 times a second, and an interrupt
+       for each kept macOS's HID driver too busy to move the pointer. The motion of the rest waits for the next report. */
+    if (!flushed) { flushed = 1; flush_mouse(); }
 }
+void vinput_poll_start(void) { flushed = 0; }
 
 /* Device configuration: the driver writes a selector and a sub-selector, then reads a size and the data. */
 u64 vinput_config(u32 k, u32 o, int wr, u32 n, u64 v) {
@@ -126,4 +130,4 @@ void vinput_tick(void) {
         else if (q->last && st[k].again < 3) { st[k].again++; vq_interrupt(k, q); }
     }
 }
-void vinput_debug(void) { LOG("\n[mon] input"); logkv("keys", nkeys); logkv("moves", nmoves); logkv("lost", lost); logkv("kbd-queue", vq_get(VD_KEYBOARD, 0) != 0); logkv("mouse-queue", vq_get(VD_MOUSE, 0) != 0); usb_hid_debug(); }
+void vinput_debug(void) { LOG("\n[mon] input"); logkv("keys", nkeys); logkv("moves", nmoves); logkv("mouse-sent", nsent); logkv("mouse-irq", nirq); logkv("waiting-x", (u64)(s64)mdx); logkv("waiting-y", (u64)(s64)mdy); { Vq *q = vq_get(VD_MOUSE, 0); logkv("mouse-buffers", q ? vq_waiting(q) : 0); } logkv("lost", lost); logkv("kbd-queue", vq_get(VD_KEYBOARD, 0) != 0); logkv("mouse-queue", vq_get(VD_MOUSE, 0) != 0); usb_hid_debug(); }
