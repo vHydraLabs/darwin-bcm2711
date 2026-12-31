@@ -308,3 +308,9 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
   es; si un aparato no tiene teclado o mouse con el protocolo simple; los 3 primeros informes de cada teclado/mouse y sus
   errores. Un aparato que no contesta después de recibir su dirección tiene un segundo intento 200 ms después.
 - Probado en QEMU: aparecen las líneas y los contadores suben al mover el mouse y tocar una tecla.
+- Fotos de la Pi: los campos de la pantalla de bloqueo salen con puntas (pentágonos) en vez de bordes redondeados, y no
+  llega al escritorio. En QEMU, sin GPU, todo se dibuja bien con la CPU. En la Pi, macOS encuentra el dispositivo Metal de
+  la V3D y Core Animation dibuja con el plug-in, que todavía está a medio hacer. Las esquinas en línea recta parecen una
+  distancia (`length`/raíz cuadrada) mal calculada en los shaders: en 4.2 la raíz va por la SFU (escritura a un registro
+  mágico, resultado en r4), no como en 7.1. Hasta arreglar eso: `GPU=0 bash build.sh --actualizar` deja el driver fuera
+  y todo se dibuja con la CPU, como en QEMU.
