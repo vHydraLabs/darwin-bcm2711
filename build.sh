@@ -61,7 +61,7 @@ EOF
 
     echo; echo "== 3/4: Armando el disco de macOS (unos 10 minutos; ahora pide la contraseña del Mac) =="
     if [ $modo = pendrive ]; then espacio=$("$PY" tools/stick.py room $O/arranque.img "$disco"); else espacio=29000000000; fi   # cabe en un pendrive de 32 GB
-    sudo "$PY" tools/disk.py image $D $O/disco.img $espacio
+    sudo MALUM_OFF="$MALUM_OFF" "$PY" tools/disk.py image $D $O/disco.img $espacio
 
     echo; echo "== 4/4: Grabando =="
     if [ $modo = pendrive ]; then

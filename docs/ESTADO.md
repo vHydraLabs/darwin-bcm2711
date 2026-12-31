@@ -314,3 +314,9 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
   distancia (`length`/raíz cuadrada) mal calculada en los shaders: en 4.2 la raíz va por la SFU (escritura a un registro
   mágico, resultado en r4), no como en 7.1. Hasta arreglar eso: `GPU=0 bash build.sh --actualizar` deja el driver fuera
   y todo se dibuja con la CPU, como en QEMU.
+- Revisión de la GPU: el cálculo de raíz cuadrada de la 4.2 está bien. Mesa lo hace igual que en la 7.1, sin el r4
+  antiguo. Sospecha nueva: el plug-in reconoce las formas de Core Animation (por ejemplo, esquinas redondeadas) por
+  números leídos en macOS 27, que en 15.6.1 pueden ser otros. Prueba: `MALUM_OFF=wsair bash build.sh --completo`
+  arma el disco con un servicio que escribe `wsair` en `/private/tmp/malum_off` en cada arranque. Así solo dibujan los
+  caminos escritos a mano del plug-in, sin los shaders de Core Animation compilados para la GPU. Si los campos salen
+  redondos, la falla está en esos shaders; si siguen con puntas, en cómo el plug-in lee las formas de macOS 15.

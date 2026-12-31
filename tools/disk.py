@@ -354,6 +354,17 @@ def build(d, img, size, boot_uuid=SYSTEM_UUID):
             say("Instalando el plug-in de Metal para la GPU de la Pi...")
             run("ditto", metal, S / "System/Library/Extensions/MalumV3DMetal.bundle")
             run("chown", "-R", "0:0", S / "System/Library/Extensions/MalumV3DMetal.bundle")
+        # Tests of the GPU's drawing: MALUM_OFF="wsair" (words of the plug-in's switch file /private/tmp/malum_off, read every
+        # half second by WindowServer) is written there at every boot. "wsair": Core Animation's own shaders are not compiled for
+        # the GPU, only the plug-in's hand-written paths draw.
+        off = os.environ.get("MALUM_OFF", "")
+        if off:
+            if not all(c.isalnum() or c == " " for c in off): stop("MALUM_OFF: solo letras, números y espacios")
+            job = {"Label": "local.darwin-bcm2711.malum-off", "RunAtLoad": True,
+                   "ProgramArguments": ["/bin/sh", "-c", f"echo {off} > /private/tmp/malum_off"]}
+            p = D / "Library/LaunchDaemons/local.darwin-bcm2711.malum-off.plist"
+            p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(plistlib.dumps(job)); p.chmod(0o644); os.chown(p, 0, 0)
+            say(f"Prueba de GPU: {off}")
 
         say("Copiando el cryptex del sistema (librerías y caché dyld; unos minutos)...")
         cx, ents = attach(d / "cryptex.img", "-readonly", "-mountroot", root)
