@@ -92,6 +92,7 @@ void prof_report(u64 ticks) {
  * (0: not yet). The list makes it at most 2 minutes late for a process that never runs while sampled. */
     { u64 hz = timer_hz; LOG("\n[mon] boot seconds now="); logdec(RD(cntpct_el0) / hz);
       for (u32 i = 0; i < NMILE; i++) { LOG(" "); LOG(mile[i]); LOG("="); logdec(mile_t[i] / hz); } }
+    { void vinput_debug(void); vinput_debug(); }   /* keys and mouse moves that reached macOS, reports from USB */
     /* Busy processes: samples in each, user+kernel, of all cores (100 a second each). */
     LOG("\n[mon] busy processes");
     u64 top_at[3][2][4] = {{{0}}};

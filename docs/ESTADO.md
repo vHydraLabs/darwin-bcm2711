@@ -295,3 +295,16 @@ loginwindow. Dos problemas del LOG.TXT, arreglados sin probar todavía en la pla
 - En QEMU (que no sirve para medir la Pi): 0,5-1 cuadros por segundo de promedio, 6-10 en el mejor segundo.
 - En QEMU el fondo a veces sale amarillo: el primer dibujo de la imagen tarda más de un minuto y macOS lo corta. En la
   Pi, unas 15 veces más rápida que QEMU, no debería pasar.
+
+## 30/12: primera prueba con la GPU en la Pi, y el USB
+
+- LOG de la Pi: reloj a 24 MHz (`hz=0x16e3600`), **la GPU arrancó dentro de macOS** (`[gpu] V3D online,
+  MalumV3DAccelerator published`; copia 1024x768 a ~5300 MB/s, cálculo 30,9 GFLOPS). launchd a los 6 s, WindowServer y
+  loginwindow a los 61 s. A los 6 minutos seguía en la pantalla de la hora, sin Dock ni Finder. Mejor segundo: 25 cuadros.
+- El mouse (Razer 1532:00b0) no se movía y el teclado (Habit) no aparece en ningún LOG: la Pi nunca lo vio. Un LOG
+  anterior sí tenía ~2400 movimientos del mismo mouse.
+- Para saber dónde falla, el LOG ahora dice: cada 2 minutos `[mon] input` (teclas y movimientos que llegaron a macOS,
+  informes del USB); el estado de cada puerto del hub; `[usb] failed ... : motivo` si un aparato falla antes de decir qué
+  es; si un aparato no tiene teclado o mouse con el protocolo simple; los 3 primeros informes de cada teclado/mouse y sus
+  errores. Un aparato que no contesta después de recibir su dirección tiene un segundo intento 200 ms después.
+- Probado en QEMU: aparecen las líneas y los contadores suben al mover el mouse y tocar una tecla.

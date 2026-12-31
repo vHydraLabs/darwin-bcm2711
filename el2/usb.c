@@ -12,7 +12,7 @@ typedef struct { u32 slot, speed, route, port, depth, mps0, tt; u32 *in, *out; R
 static u64 x, op, rt, db; static u32 brk_, ctxsz, nports, ndev; static u64 *dcbaa; static Ring cmd; static Trb *ev; static u32 evi, evc;
 static Dev devs[12]; static u8 *buf, *big; static u32 tag; static const char *step; static u32 lastcode;
 static u32 p2, p2n, part, spc, fatlba, datalba, logclus, logsize; static Dev *disk;
-typedef struct { Dev *d; u32 ep, kind, iface, len, ival, bad, fails; Ring r; u8 *data, prev[8]; } Hid;    /* kind: 1 keyboard, 2 mouse */
+typedef struct { Dev *d; u32 ep, kind, iface, len, ival, bad, fails, said; Ring r; u8 *data, prev[8]; } Hid;    /* kind: 1 keyboard, 2 mouse */
 static Hid hids[6]; static u32 nhid; static u64 reports;
 static int hid_done(const Trb *v);
 
@@ -189,9 +189,10 @@ static int hid_done(const Trb *v) {
     for (u32 i = 0; i < nhid; i++) {
         Hid *h = &hids[i]; u32 c = v->c >> 24;
         if (h->d->slot != v->d >> 24 || h->ep != (v->d >> 16 & 31)) continue;
-        if (c != 1 && c != 13) { h->bad = c; return 1; }
+        if (c != 1 && c != 13) { h->bad = c; if (h->said < 3) { h->said++; LOG("[usb] report failed"); logkv("endpoint", h->ep); logkv("code", c); LOG("\n"); } return 1; }
         u32 n = h->len - (v->c & 0xffffff); if (n > h->len) n = 0;
         reports++; h->fails = 0;
+        if (h->said < 3) { h->said++; LOG("[usb] report"); logkv("endpoint", h->ep); logkv("bytes", n); logkv("data", n >= 8 ? *(u64 *)h->data : n >= 4 ? *(u32 *)h->data : h->data[0]); LOG("\n"); }   /* the first few: what this device sends */
         if (h->kind == 1) vinput_keyboard(h->prev, h->data, n); else vinput_mouse(h->data, n);
         hid_queue(h); return 1;
     }
@@ -206,7 +207,7 @@ static int hid(Dev *d, u32 total) {
             hids[nhid + n++] = (Hid){.d = d, .ep = (p[2] & 15) * 2 + 1, .kind = kind, .iface = iface, .len = le16(p + 4) & 0x7ff, .ival = p[6]}; kind = 0;
         }
     }
-    if (!n) return 0;
+    if (!n) { LOG("[usb]   no keyboard or mouse that speaks the boot protocol\n"); return 0; }
     u32 *ic = d->in; for (u32 i = 0; i < 33 * ctxsz / 4; i++) ic[i] = 0;
     ic[1] = 1;
     for (u32 i = 0; i < n; i++) {
@@ -218,7 +219,7 @@ static int hid(Dev *d, u32 total) {
         ic[1] |= 1u << h->ep; if (h->ep > last) last = h->ep;
     }
     copy(ctx(ic, 1), d->out, 32); ctx(ic, 1)[0] = (ctx(ic, 1)[0] & 0x07ffffff) | last << 27; ctx(ic, 1)[3] = 0;
-    if (command((u64)ic, 12 << 10 | d->slot << 24, 0) != 1 || control(d, 0, 9, conf, 0, 0) < 0) return 0;
+    if (command((u64)ic, 12 << 10 | d->slot << 24, 0) != 1 || control(d, 0, 9, conf, 0, 0) < 0) { LOG("[usb]   keyboard or mouse: setup failed\n"); return 0; }
     for (u32 i = 0; i < n; i++) {
         Hid *h = &hids[nhid + i];
         control(h->d, 0x21, 11, 0, h->iface, 0); control(h->d, 0x21, 10, 0, h->iface, 0);    /* boot protocol; report only changes */
@@ -267,7 +268,8 @@ static int hub(Dev *d) {
         control(d, 0x23, 1, 16, p, 0); if (control(d, 0x23, 3, 4, p, 0) < 0) continue;
         u32 st = 0; u64 t = ms(); do { wait_ms(10); if (control(d, 0xa3, 0, 0, p, 4) < 4) break; st = le32(buf); } while (!(st >> 20 & 1) && ms() - t < 800);
         control(d, 0x23, 1, 20, p, 0); wait_ms(20);
-        if (!(st & 2)) continue;
+        LOG("[usb]   hub port"); logkv("n", p); logkv("status", st); LOG("\n");
+        if (!(st & 2)) { LOG("[usb]   not enabled after reset\n"); continue; }
         u32 sp = st >> 9 & 1 ? 2 : st >> 10 & 1 ? 3 : 1;                    /* keyboards and mice are slower: they go through the translator */
         ok |= attach(d->port, d->route | p << 4 * d->depth, d->depth + 1, sp, d->speed == 3 && sp < 3 ? d->slot | p << 8 : d->tt);
     }
@@ -275,7 +277,15 @@ static int hub(Dev *d) {
 }
 /* A device answers at this place: give it an address and look at what it is. Returns 1 once the log file is found.
  * tt: the slot and port of the USB 2 hub that translates for a slower device. */
+static u32 nseen;                                                            /* devices that got as far as their "[usb] device" line */
+static int attach_dev(u32 port, u32 route, u32 depth, u32 speed, u32 tt);
 static int attach(u32 port, u32 route, u32 depth, u32 speed, u32 tt) {
+    u32 seen = nseen; int r = attach_dev(port, route, depth, speed, tt);
+    /* A device that fails before it says what it is left no trace (the keyboard that never showed up): say where it stopped. */
+    if (nseen == seen) { LOG("[usb] failed"); logkv("port", port); logkv("route", route); logkv("speed", speed); LOG(": "); LOG(step); LOG("\n"); }
+    return r;
+}
+static int attach_dev(u32 port, u32 route, u32 depth, u32 speed, u32 tt) {
     if (ndev >= sizeof devs / sizeof *devs) return 0;
     Dev *d = &devs[ndev++]; *d = (Dev){.speed = speed, .route = route, .port = port, .depth = depth, .mps0 = speed >= 4 ? 512 : speed == 3 ? 64 : 8, .tt = speed < 3 ? tt : 0};
     say("no slot"); if (command(0, 9 << 10, &d->slot) != 1 || !d->slot) return 0;
@@ -285,10 +295,10 @@ static int attach(u32 port, u32 route, u32 depth, u32 speed, u32 tt) {
     u32 *c = ctx(d->in, 2); c[1] = 3 << 1 | 4 << 3 | d->mps0 << 16; c[2] = (u32)r | 1; c[3] = r >> 32; c[4] = 8;
     say("device does not take an address"); if (command((u64)d->in, 11 << 10 | d->slot << 24, 0) != 1) return 0;
     wait_ms(10); say("device does not answer");
-    if (control(d, 0x80, 6, 0x100, 0, 8) < 8) return 0;
+    if (control(d, 0x80, 6, 0x100, 0, 8) < 8) { wait_ms(200); if (control(d, 0x80, 6, 0x100, 0, 8) < 8) return 0; }   /* slow ones: once more */
     if (speed < 3 && buf[7] != d->mps0) { d->mps0 = buf[7]; d->in[1] = 2; c[1] = (c[1] & 0xffff) | d->mps0 << 16; if (command((u64)d->in, 13 << 10 | d->slot << 24, 0) != 1) return 0; }
     if (control(d, 0x80, 6, 0x100, 0, 18) < 18) return 0;
-    u32 cls = buf[4]; LOG("[usb] device"); logkv("port", port); logkv("route", route); logkv("speed", speed); logkv("id", le16(buf + 8) << 16 | le16(buf + 10)); logkv("class", cls); LOG("\n");
+    u32 cls = buf[4]; nseen++; LOG("[usb] device"); logkv("port", port); logkv("route", route); logkv("speed", speed); logkv("id", le16(buf + 8) << 16 | le16(buf + 10)); logkv("class", cls); LOG("\n");
     if (control(d, 0x80, 6, 0x200, 0, 9) < 9) return 0;
     u32 total = le16(buf + 2); if (total > 1024) total = 1024;
     if (control(d, 0x80, 6, 0x200, 0, total) < (int)total) return 0;
